@@ -1,0 +1,6 @@
+{
+  "name": "ResQLink",
+  "description": "Multi-source road crash detection, human-supervised verification, explainable urgency triage, and hospital dispatch coordination platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
