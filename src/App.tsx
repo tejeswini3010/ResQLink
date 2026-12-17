@@ -147,7 +147,12 @@ export default function App() {
     setErrorMsg(null);
     try {
       const res = await fetch(apiUrl('/api/dashboard'));
-      if (!res.ok) throw new Error('Unable to load ResQLink AI backend database.');
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error(
+          'Unable to reach ResQLink AI backend (/api/dashboard). Deploy full-stack with "npm run build && npm start" (node server.ts) or set VITE_API_BASE_URL to your live backend.',
+        );
+      }
       const data = (await res.json()) as DashboardPayload;
       applyPayload(data);
     } catch (err) {

@@ -3,7 +3,7 @@ import type {
   CCTVCameraRecord,
   HospitalRecord,
   IncidentRecord,
-} from '../types/resqlink';
+} from '../types/resqlink.ts';
 
 export type IndiaRegionId =
   | 'bengaluru'
