@@ -54,7 +54,13 @@ export function CctvMonitoringPage({
   onOpenDashboard,
 }: CctvMonitoringPageProps) {
   const [selectedClipIdx, setSelectedClipIdx] = useState(0);
-  const [selectedCameraId, setSelectedCameraId] = useState(cameras[0]?.camera_id || 'CAM-01');
+  const [selectedCameraId, setSelectedCameraId] = useState(cameras[0]?.camera_id || 'CAM-BLR-01');
+
+  useEffect(() => {
+    if (cameras.length > 0 && !cameras.some((c) => c.camera_id === selectedCameraId)) {
+      setSelectedCameraId(cameras[0].camera_id);
+    }
+  }, [cameras, selectedCameraId]);
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
   const [uploadedVideoName, setUploadedVideoName] = useState<string>('');
   const [running, setRunning] = useState(false);
@@ -396,7 +402,9 @@ export function CctvMonitoringPage({
                     type="button"
                     onClick={() => {
                       setSelectedClipIdx(idx);
-                      setSelectedCameraId(c.cameraId);
+                      if (cameras[idx] || cameras[0]) {
+                        setSelectedCameraId((cameras[idx] || cameras[0]).camera_id);
+                      }
                       setDetectionOutput(null);
                       setAlertId(null);
                     }}

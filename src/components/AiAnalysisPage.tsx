@@ -23,6 +23,7 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
     'INTERSECTION',
   );
   const [prediction, setPrediction] = useState<AIUrgencyResult | null>(null);
+  const [predictError, setPredictError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -66,6 +67,7 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
   const handlePredict = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
+    setPredictError(null);
     try {
       const res = await fetch(apiUrl('/api/ai/predict'), {
         method: 'POST',
@@ -82,34 +84,49 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
       if (res.ok) {
         const data = (await res.json()) as AIUrgencyResult;
         setPrediction(data);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setPredictError(err.error || 'Invalid input for urgency classification.');
       }
+    } catch {
+      setPredictError('Network error while calling AI prediction endpoint.');
     } finally {
       setLoading(false);
     }
   };
 
+  const sampleSummary = metrics[0];
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">
-          AI Urgency Classification & Model Evaluation
-        </h1>
-        <p className="text-xs text-slate-600 mt-0.5">
-          Comparison of Random Forest Classifier vs Decision Tree Classifier on the 24-row labelled
-          sample dataset (`django_backend/ml_pipeline/sample_urgency_dataset.csv`).
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">
+            AI Urgency Classification &amp; Model Evaluation
+          </h1>
+          <p className="text-xs text-slate-600 mt-0.5">
+            Comparison of Random Forest Classifier vs Decision Tree Classifier on the 24-row labelled
+            sample dataset (<code className="font-mono">sample_urgency_dataset.csv</code>).
+          </p>
+        </div>
+        <span className="text-xs font-mono font-semibold bg-amber-100 text-amber-900 border border-amber-300 px-3 py-1 rounded-lg">
+          PRELIMINARY EVALUATION (n={sampleSummary?.dataset_size ?? 24}, holdout n={sampleSummary?.test_size ?? 12})
+        </span>
       </div>
 
       {/* Explicit Medical Safeguard Banner */}
       <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs text-amber-950 flex items-start gap-3">
         <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
         <div className="space-y-1">
-          <div className="font-semibold">Non-Clinical Decision Support Safeguard</div>
+          <div className="font-semibold">
+            Preliminary Small-Dataset Metrics &amp; Non-Clinical Safeguard
+          </div>
           <p>
-            AI urgency outputs (HIGH, MEDIUM, LOW) are operational prioritization aids only—not a
-            medical diagnosis or clinical triage tool. Missing or unknown fields (such as unknown
-            injury status from CCTV frames) are never automatically downgraded to LOW urgency.
-            Human verification and override are mandatory.
+            {sampleSummary?.evaluation_note ||
+              'Preliminary benchmark evaluated on a small 24-row sample dataset (12-row stratified holdout). Not a clinically validated triage model.'}{' '}
+            AI urgency outputs (HIGH, MEDIUM, LOW) are operational prioritization aids only—unknown
+            or missing fields are never downgraded to LOW urgency, and human coordinator verification
+            is mandatory.
           </p>
         </div>
       </div>
@@ -122,9 +139,11 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
               key={m.algorithm}
               className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-slate-900">{m.algorithm}</h2>
-                <span className="text-[11px] font-mono text-slate-500">Test Set (n=12)</span>
+                <span className="text-[10px] font-mono bg-amber-50 text-amber-900 border border-amber-200 px-2 py-0.5 rounded">
+                  Preliminary (n={m.test_size ?? 12})
+                </span>
               </div>
 
               <div className="grid grid-cols-2 gap-3 text-xs">
@@ -194,11 +213,12 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
 
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
           <h2 className="text-sm font-semibold text-slate-900">
-            Classifier Benchmark Comparison (Chart.js)
+            Preliminary Model Benchmark Comparison
           </h2>
           <p className="text-xs text-slate-600">
-            Evaluated on labelled sample holdout rows (`HIGH`, `MEDIUM`, `LOW`). Neither model is
-            claimed as clinical accuracy.
+            Evaluated on small holdout rows (<code className="font-mono">HIGH</code>,{' '}
+            <code className="font-mono">MEDIUM</code>, <code className="font-mono">LOW</code>).
+            Neither model represents clinical diagnostic accuracy.
           </p>
           <div className="h-64">
             <canvas ref={chartRef} />
@@ -214,6 +234,12 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
             Interactive Urgency Feature Sandbox
           </h2>
         </div>
+
+        {predictError && (
+          <div className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-lg text-xs">
+            {predictError}
+          </div>
+        )}
 
         <form onSubmit={handlePredict} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 text-xs items-end">
           <div>
@@ -278,7 +304,7 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
               id="ai-vehicles"
               type="number"
               min={1}
-              max={12}
+              max={100}
               value={vehiclesInvolved}
               onChange={(e) => setVehiclesInvolved(e.target.value)}
               placeholder="Unknown"
@@ -310,7 +336,7 @@ export function AiAnalysisPage({ metrics }: AiAnalysisPageProps) {
             className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
           >
             <Play className="w-3.5 h-3.5" />
-            Run Classifier
+            {loading ? 'Running...' : 'Run Classifier'}
           </button>
         </form>
 

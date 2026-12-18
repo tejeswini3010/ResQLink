@@ -167,6 +167,11 @@ export function evaluateUrgencyTestSet(): ModelMetricSummary[] {
       recall,
       f1_score,
       confusion_matrix: matrix,
+      dataset_size: 24,
+      test_size: SAMPLE_TEST_ROWS.length,
+      is_preliminary: true,
+      evaluation_note:
+        'Preliminary benchmark evaluated on a small 24-row sample dataset (12-row stratified holdout). Not a clinically validated triage model.',
     };
   };
 

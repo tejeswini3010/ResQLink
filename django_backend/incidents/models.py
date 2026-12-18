@@ -4,12 +4,23 @@ from django.db import models
 
 class User(AbstractUser):
     ROLE_CHOICES = [
+        ("PUBLIC", "Public User"),
         ("COORDINATOR", "Emergency Coordinator"),
-        ("OPERATOR", "EMS Operator"),
+        ("AMBULANCE", "Ambulance Personnel"),
         ("ADMIN", "System Admin"),
     ]
-    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default="COORDINATOR")
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default="PUBLIC")
     phone = models.CharField(max_length=24, blank=True)
+
+
+class AuthToken(models.Model):
+    key = models.CharField(max_length=80, unique=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="auth_tokens")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    def __str__(self):
+        return f"Token({self.user.username}, {self.user.role})"
 
 
 class AppSetting(models.Model):
@@ -82,6 +93,7 @@ class Incident(models.Model):
     ]
     VERIFICATION_CHOICES = [
         ("PENDING_VERIFICATION", "Pending Verification"),
+        ("NEEDS_REVIEW", "Needs Further Review"),
         ("VERIFIED", "Verified"),
         ("REJECTED", "Rejected"),
     ]
@@ -136,6 +148,9 @@ class Incident(models.Model):
     selected_hospital = models.ForeignKey(
         Hospital, null=True, blank=True, on_delete=models.SET_NULL
     )
+    duplicate_of = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="duplicates"
+    )
     is_simulated = models.BooleanField(default=False)
     is_demo = models.BooleanField(default=True)
     timestamp = models.DateTimeField(auto_now_add=True)
@@ -169,3 +184,27 @@ class ResponseLog(models.Model):
 
     class Meta:
         ordering = ["created_at"]
+
+
+class Notification(models.Model):
+    SEVERITY_CHOICES = [
+        ("INFO", "Info"),
+        ("WARNING", "Warning"),
+        ("HIGH", "High"),
+    ]
+    notification_id = models.CharField(max_length=40, unique=True)
+    recipient_role = models.CharField(max_length=20, default="ALL")
+    incident = models.ForeignKey(
+        Incident, null=True, blank=True, on_delete=models.CASCADE, related_name="notifications"
+    )
+    title = models.CharField(max_length=140)
+    message = models.TextField()
+    severity = models.CharField(max_length=16, choices=SEVERITY_CHOICES, default="INFO")
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.notification_id}: {self.title}"

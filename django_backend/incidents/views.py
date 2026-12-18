@@ -1,8 +1,14 @@
+import hmac
 import json
-import math
+import os
+import secrets
 import uuid
+from datetime import timedelta
+
+from django.contrib.auth import authenticate
 from django.db import transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -12,10 +18,13 @@ from ml_pipeline.train_urgency_model import load_metrics, predict_urgency
 from .models import (
     Ambulance,
     AppSetting,
+    AuthToken,
     CCTVCamera,
     Hospital,
     Incident,
+    Notification,
     ResponseLog,
+    User,
     VehicleAlert,
 )
 from .regions import INDIA_REGIONS
@@ -24,21 +33,198 @@ from .serializers import (
     CCTVCameraSerializer,
     HospitalSerializer,
     IncidentSerializer,
+    NotificationSerializer,
+    UserPublicSerializer,
+    haversine_km,
 )
 
 
-def _haversine_km(lat1, lng1, lat2, lng2):
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return round(r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 2)
+def _create_notification(title, message, severity="INFO", recipient_role="ALL", incident=None):
+    return Notification.objects.create(
+        notification_id=f"NTF-{uuid.uuid4().hex[:6].upper()}",
+        recipient_role=recipient_role,
+        incident=incident,
+        title=title[:140],
+        message=message,
+        severity=severity,
+    )
+
+
+def _resolve_user(request):
+    auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+    if not auth_header.startswith("Bearer "):
+        return None
+    token_key = auth_header[7:].strip()
+    if not token_key:
+        return None
+    token = (
+        AuthToken.objects.select_related("user")
+        .filter(key=token_key, expires_at__gt=timezone.now())
+        .first()
+    )
+    if not token or not token.user.is_active:
+        return None
+    return token.user
+
+
+def _require_roles(request, allowed_roles):
+    user = _resolve_user(request)
+    if user is None:
+        return None, Response(
+            {"error": "Authentication required. Sign in with an authorized role account."},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+    if user.role not in allowed_roles:
+        return user, Response(
+            {
+                "error": f"Role '{user.role}' is not permitted for this action. Required: {', '.join(allowed_roles)}."
+            },
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return user, None
+
+
+def _issue_token(user):
+    token = AuthToken.objects.create(
+        key=secrets.token_urlsafe(36),
+        user=user,
+        expires_at=timezone.now() + timedelta(hours=24),
+    )
+    return token.key
+
+
+def _safe_float(val, default, min_v=-90.0, max_v=90.0):
+    if val in (None, ""):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (min_v <= num <= max_v):
+        return None
+    return num
+
+
+def _safe_image_data(raw):
+    if not raw:
+        return ""
+    val = str(raw).strip()
+    if val.startswith("data:image/"):
+        return val[:2_000_000]
+    return ""
+
+
+def _compute_hospital_recommendations(inc, hospitals):
+    eff_urgency = inc.coordinator_urgency_override or inc.ai_urgency_suggestion
+    desc_text = f"{inc.category} {inc.description} {inc.impact_indicator}".lower()
+    needs_trauma = eff_urgency == "HIGH" or any(
+        k in desc_text for k in ("trauma", "unconscious", "trapped", "pedestrian", "airbag", "pileup")
+    )
+    needs_imaging = any(k in desc_text for k in ("head", "neuro", "fracture", "skid", "unconscious"))
+
+    speed_kmh = 34.0 if inc.road_type == "HIGHWAY" else 24.0
+    results = []
+    for h in hospitals:
+        dist_km = haversine_km(inc.latitude, inc.longitude, h.latitude, h.longitude)
+        est_min = max(3, round((dist_km / speed_kmh) * 60))
+        fac_list = [f.strip() for f in (h.available_facilities or "").split(",") if f.strip()]
+        fac_lower = " ".join(fac_list).lower()
+
+        reasons = [f"Straight-line distance {dist_km} km (~{est_min} min planning estimate)"]
+        score = max(0.0, 100.0 - dist_km * 7.5)
+
+        if "emergency" in fac_lower or "casualty" in fac_lower or "er" in fac_lower:
+            score += 8.0
+            reasons.append("24x7 emergency department listed in directory")
+        if needs_trauma and ("trauma" in fac_lower or "icu" in fac_lower):
+            score += 18.0
+            reasons.append(f"Listed trauma/ICU capability aligns with {eff_urgency} urgency")
+        if needs_imaging and ("ct" in fac_lower or "mri" in fac_lower or "neuro" in fac_lower):
+            score += 10.0
+            reasons.append("Listed CT/MRI/neuro care matches reported incident category")
+        if "blood bank" in fac_lower and ("bleed" in desc_text or "injur" in desc_text or eff_urgency == "HIGH"):
+            score += 6.0
+            reasons.append("Listed blood bank support in sample directory")
+
+        results.append(
+            {
+                **HospitalSerializer(h).data,
+                "distance_km": dist_km,
+                "estimated_travel_min": est_min,
+                "recommendation_score": round(score, 1),
+                "recommendation_reasons": reasons,
+                "disclaimer": "Sample facility directory only; not live bed, ICU, or ED availability.",
+            }
+        )
+    results.sort(key=lambda x: (-x["recommendation_score"], x["distance_km"]))
+    return results
+
+
+def _compute_analytics(incidents):
+    by_source = {"CCTV_ALERT": 0, "VEHICLE_ALERT": 0, "PUBLIC_REPORT": 0}
+    by_urgency = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    by_verification = {
+        "PENDING_VERIFICATION": 0,
+        "NEEDS_REVIEW": 0,
+        "VERIFIED": 0,
+        "REJECTED": 0,
+    }
+    by_response = {
+        "ALERT_RECEIVED": 0,
+        "INCIDENT_REVIEWED": 0,
+        "INCIDENT_VERIFIED": 0,
+        "AMBULANCE_ASSIGNED": 0,
+        "AMBULANCE_EN_ROUTE": 0,
+        "ARRIVAL_RECORDED": 0,
+    }
+
+    ver_delays = []
+    assign_delays = []
+    arrival_delays = []
+    pending_over_10m = 0
+    duplicates_linked = 0
+    now = timezone.now()
+
+    for inc in incidents:
+        by_source[inc.source] = by_source.get(inc.source, 0) + 1
+        eff_u = inc.coordinator_urgency_override or inc.ai_urgency_suggestion
+        by_urgency[eff_u] = by_urgency.get(eff_u, 0) + 1
+        by_verification[inc.verification_status] = by_verification.get(inc.verification_status, 0) + 1
+        by_response[inc.response_status] = by_response.get(inc.response_status, 0) + 1
+
+        if inc.duplicate_of_id:
+            duplicates_linked += 1
+        if inc.verification_status in ("PENDING_VERIFICATION", "NEEDS_REVIEW"):
+            if (now - inc.timestamp).total_seconds() >= 600:
+                pending_over_10m += 1
+
+        logs = {log.milestone: log.created_at for log in inc.response_logs.all()}
+        t0 = logs.get("Alert received", inc.timestamp)
+        if "Incident verified" in logs:
+            ver_delays.append(max(0.0, (logs["Incident verified"] - t0).total_seconds() / 60.0))
+        if "Ambulance assigned" in logs:
+            assign_delays.append(max(0.0, (logs["Ambulance assigned"] - t0).total_seconds() / 60.0))
+        if "Arrival recorded" in logs:
+            arrival_delays.append(max(0.0, (logs["Arrival recorded"] - t0).total_seconds() / 60.0))
+
+    return {
+        "total_incidents": len(incidents),
+        "by_source": by_source,
+        "by_urgency": by_urgency,
+        "by_verification": by_verification,
+        "by_response": by_response,
+        "duplicates_linked": duplicates_linked,
+        "pending_over_10m": pending_over_10m,
+        "avg_verification_delay_min": round(sum(ver_delays) / len(ver_delays), 1) if ver_delays else 0.0,
+        "avg_assignment_delay_min": round(sum(assign_delays) / len(assign_delays), 1) if assign_delays else 0.0,
+        "avg_arrival_delay_min": round(sum(arrival_delays) / len(arrival_delays), 1) if arrival_delays else 0.0,
+    }
 
 
 def seed_region_into_sqlite(region_id="bengaluru"):
     region = INDIA_REGIONS.get(region_id, INDIA_REGIONS["bengaluru"])
     with transaction.atomic():
+        Notification.objects.all().delete()
         ResponseLog.objects.all().delete()
         VehicleAlert.objects.all().delete()
         Incident.objects.all().delete()
@@ -161,6 +347,23 @@ def seed_region_into_sqlite(region_id="bengaluru"):
                 ResponseLog.objects.create(
                     incident=inc, milestone="Arrival recorded", notes="Simulated arrival recorded."
                 )
+
+            if ver_status == "PENDING_VERIFICATION":
+                _create_notification(
+                    title=f"Pending Verification: {inc_id}",
+                    message=f"{src.replace('_', ' ')} flagged near {loc}. Coordinator review needed.",
+                    severity="WARNING" if pred["suggested_priority"] != "HIGH" else "HIGH",
+                    recipient_role="COORDINATOR",
+                    incident=inc,
+                )
+            elif amb_id:
+                _create_notification(
+                    title=f"Ambulance {amb_id} Assigned ({inc_id})",
+                    message=f"Sample unit {amb_id} linked to {loc}.",
+                    severity="INFO",
+                    recipient_role="AMBULANCE",
+                    incident=inc,
+                )
     return region
 
 
@@ -174,12 +377,15 @@ def _dashboard_payload():
     if not Incident.objects.exists() and not CCTVCamera.objects.exists():
         seed_region_into_sqlite("bengaluru")
     region = _get_active_region()
-    incidents = Incident.objects.select_related(
-        "camera", "assigned_ambulance", "selected_hospital"
-    ).prefetch_related("response_logs")
+    incidents = list(
+        Incident.objects.select_related(
+            "camera", "assigned_ambulance", "selected_hospital", "duplicate_of"
+        ).prefetch_related("response_logs", "duplicates")
+    )
     ambulances = Ambulance.objects.prefetch_related("incidents").all()
     hospitals = Hospital.objects.all()
     cameras = CCTVCamera.objects.all()
+    notifications = Notification.objects.select_related("incident").all()[:25]
     return {
         "region_id": region["id"],
         "center": region["center"],
@@ -187,12 +393,186 @@ def _dashboard_payload():
             {"id": r["id"], "label": r["label"], "state": r["state"], "center": r["center"]}
             for r in INDIA_REGIONS.values()
         ],
-        "incidents": IncidentSerializer(incidents, many=True).data,
+        "incidents": IncidentSerializer(
+            incidents, many=True, context={"all_incidents": incidents}
+        ).data,
         "ambulances": AmbulanceSerializer(ambulances, many=True).data,
         "hospitals": HospitalSerializer(hospitals, many=True).data,
         "cameras": CCTVCameraSerializer(cameras, many=True).data,
+        "notifications": NotificationSerializer(notifications, many=True).data,
+        "analytics": _compute_analytics(incidents),
         "ai_metrics": load_metrics(),
     }
+
+
+@api_view(["GET"])
+def auth_me(request):
+    user = _resolve_user(request)
+    admin_exists = User.objects.filter(role="ADMIN").exists()
+    env_passcode_configured = bool(os.environ.get("RESQLINK_ADMIN_PASSCODE"))
+    return Response(
+        {
+            "authenticated": user is not None,
+            "user": UserPublicSerializer(user).data if user else None,
+            "effective_role": user.role if user else "PUBLIC",
+            "admin_claimed": admin_exists,
+            "env_admin_passcode_configured": env_passcode_configured,
+        }
+    )
+
+
+@api_view(["POST"])
+def auth_bootstrap_admin(request):
+    if User.objects.filter(role="ADMIN").exists():
+        return Response(
+            {"error": "An Administrator account is already configured. Please sign in."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    username = str(request.data.get("username") or "").strip()
+    password = str(request.data.get("password") or "")
+    full_name = str(request.data.get("full_name") or "System Administrator").strip()
+    if len(username) < 3 or len(password) < 6:
+        return Response(
+            {"error": "Username (>= 3 chars) and password (>= 6 chars) are required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if User.objects.filter(username=username).exists():
+        return Response({"error": "Username already exists."}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        user = User.objects.create_user(
+            username=username,
+            password=password,
+            first_name=full_name,
+            role="ADMIN",
+            is_staff=True,
+            is_superuser=True,
+        )
+    token = _issue_token(user)
+    return Response(
+        {"token": token, "user": UserPublicSerializer(user).data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+def auth_register(request):
+    username = str(request.data.get("username") or "").strip()
+    password = str(request.data.get("password") or "")
+    full_name = str(request.data.get("full_name") or "").strip()
+    phone = str(request.data.get("phone") or "").strip()
+    if len(username) < 3 or len(password) < 6:
+        return Response(
+            {"error": "Username (>= 3 chars) and password (>= 6 chars) are required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if User.objects.filter(username=username).exists():
+        return Response({"error": "Username already exists."}, status=status.HTTP_400_BAD_REQUEST)
+    # Self-registration is strictly restricted to PUBLIC role
+    user = User.objects.create_user(
+        username=username,
+        password=password,
+        first_name=full_name,
+        phone=phone,
+        role="PUBLIC",
+    )
+    token = _issue_token(user)
+    return Response(
+        {"token": token, "user": UserPublicSerializer(user).data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["POST"])
+def auth_login(request):
+    username = str(request.data.get("username") or "").strip()
+    password = str(request.data.get("password") or "")
+    admin_passcode = str(request.data.get("admin_passcode") or "")
+
+    configured_passcode = os.environ.get("RESQLINK_ADMIN_PASSCODE", "")
+    if admin_passcode and configured_passcode:
+        if hmac.compare_digest(admin_passcode, configured_passcode):
+            admin_user, _ = User.objects.get_or_create(
+                username="env_admin",
+                defaults={"first_name": "Environment Admin", "role": "ADMIN", "is_staff": True},
+            )
+            if admin_user.role != "ADMIN":
+                admin_user.role = "ADMIN"
+                admin_user.save()
+            return Response({"token": _issue_token(admin_user), "user": UserPublicSerializer(admin_user).data})
+        return Response({"error": "Invalid admin passcode."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    user = authenticate(username=username, password=password)
+    if user is None or not user.is_active:
+        return Response({"error": "Invalid username or password."}, status=status.HTTP_401_UNAUTHORIZED)
+    return Response({"token": _issue_token(user), "user": UserPublicSerializer(user).data})
+
+
+@api_view(["POST"])
+def auth_logout(request):
+    auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+    if auth_header.startswith("Bearer "):
+        token_key = auth_header[7:].strip()
+        AuthToken.objects.filter(key=token_key).delete()
+    return Response({"ok": True})
+
+
+@api_view(["GET", "POST"])
+def auth_users(request):
+    _, err = _require_roles(request, ("ADMIN",))
+    if err:
+        return err
+
+    if request.method == "GET":
+        users = User.objects.order_by("role", "username")
+        return Response({"users": UserPublicSerializer(users, many=True).data})
+
+    username = str(request.data.get("username") or "").strip()
+    password = str(request.data.get("password") or "")
+    role = str(request.data.get("role") or "COORDINATOR").upper()
+    full_name = str(request.data.get("full_name") or "").strip()
+    phone = str(request.data.get("phone") or "").strip()
+
+    if role not in ("PUBLIC", "COORDINATOR", "AMBULANCE", "ADMIN"):
+        return Response({"error": "Invalid user role."}, status=status.HTTP_400_BAD_REQUEST)
+    if len(username) < 3 or len(password) < 6:
+        return Response(
+            {"error": "Username (>= 3 chars) and password (>= 6 chars) are required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if User.objects.filter(username=username).exists():
+        return Response({"error": "Username already exists."}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = User.objects.create_user(
+        username=username,
+        password=password,
+        first_name=full_name or username,
+        phone=phone,
+        role=role,
+        is_staff=(role == "ADMIN"),
+    )
+    return Response(
+        {"user": UserPublicSerializer(user).data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["PATCH"])
+def auth_user_detail(request, username):
+    admin_user, err = _require_roles(request, ("ADMIN",))
+    if err:
+        return err
+    target = get_object_or_404(User, username=username)
+    next_role = request.data.get("role")
+    if next_role:
+        if next_role not in ("PUBLIC", "COORDINATOR", "AMBULANCE", "ADMIN"):
+            return Response({"error": "Invalid user role."}, status=status.HTTP_400_BAD_REQUEST)
+        target.role = next_role
+        target.is_staff = next_role == "ADMIN"
+    if "is_active" in request.data and target.username != admin_user.username:
+        target.is_active = bool(request.data["is_active"])
+    target.save()
+    return Response({"user": UserPublicSerializer(target).data})
 
 
 @api_view(["GET"])
@@ -202,6 +582,9 @@ def dashboard_overview(request):
 
 @api_view(["POST"])
 def reset_demo_data(request):
+    _, err = _require_roles(request, ("ADMIN",))
+    if err:
+        return err
     region_id = request.data.get("regionId") or request.data.get("region_id") or "bengaluru"
     seed_region_into_sqlite(region_id)
     return Response(_dashboard_payload())
@@ -210,16 +593,26 @@ def reset_demo_data(request):
 @api_view(["POST"])
 def submit_public_report(request):
     data = request.data
-    if not data.get("location") or not data.get("description"):
+    if not str(data.get("location") or "").strip() or not str(data.get("description") or "").strip():
         return Response(
             {"error": "Accident location and description are required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     region = _get_active_region()
+    lat = _safe_float(data.get("latitude"), region["center"][0], -90.0, 90.0)
+    lng = _safe_float(data.get("longitude"), region["center"][1], -180.0, 180.0)
+    if lat is None or lng is None:
+        return Response({"error": "Invalid GPS coordinates."}, status=status.HTTP_400_BAD_REQUEST)
+
     desc = str(data.get("description", "")).strip()
     vehicles = data.get("vehicles_involved")
-    veh_int = int(vehicles) if vehicles not in (None, "", "unknown") else None
+    veh_int = None
+    if vehicles not in (None, "", "unknown"):
+        try:
+            veh_int = int(vehicles)
+        except (TypeError, ValueError):
+            return Response({"error": "Invalid vehicles_involved number."}, status=status.HTTP_400_BAD_REQUEST)
 
     impact = data.get("impact_indicator")
     if not impact:
@@ -246,19 +639,19 @@ def submit_public_report(request):
     inc = Incident.objects.create(
         incident_id=inc_id,
         source="PUBLIC_REPORT",
-        location=str(data["location"]).strip(),
-        latitude=float(data.get("latitude") or region["center"][0]),
-        longitude=float(data.get("longitude") or region["center"][1]),
+        location=str(data["location"]).strip()[:180],
+        latitude=lat,
+        longitude=lng,
         description=desc,
-        category=data.get("category", "Road Collision"),
-        road_type=data.get("road_type", "INTERSECTION"),
+        category=str(data.get("category") or "Road Collision")[:60],
+        road_type=str(data.get("road_type") or "INTERSECTION")[:40],
         vehicles_involved=veh_int,
-        impact_indicator=impact,
-        reporter_name=str(data.get("reporter_name") or "").strip() or "Anonymous Public Reporter",
-        reporter_contact=str(data.get("contact_number") or "").strip(),
+        impact_indicator=str(impact)[:60],
+        reporter_name=(str(data.get("reporter_name") or "").strip() or "Anonymous Public Reporter")[:100],
+        reporter_contact=str(data.get("contact_number") or "").strip()[:40],
         evidence_image=request.FILES.get("image"),
-        evidence_image_name=str(data.get("evidence_image_name") or ""),
-        evidence_image_data=str(data.get("evidence_image_url") or ""),
+        evidence_image_name=str(data.get("evidence_image_name") or "")[:160],
+        evidence_image_data=_safe_image_data(data.get("evidence_image_url")),
         ai_urgency_suggestion=pred["suggested_priority"],
         ai_confidence=pred["confidence"],
         ai_analysis_json=json.dumps(pred),
@@ -269,18 +662,33 @@ def submit_public_report(request):
     )
     ResponseLog.objects.create(
         incident=inc,
+        actor=_resolve_user(request),
         milestone="Alert received",
         notes="Submitted via Public Accident Reporting page (contact masked from public view).",
+    )
+    _create_notification(
+        title=f"New Public Report: {inc_id}",
+        message=f"Reported at {inc.location}. Suggested urgency: {pred['suggested_priority']}.",
+        severity="HIGH" if pred["suggested_priority"] == "HIGH" else "WARNING",
+        recipient_role="COORDINATOR",
+        incident=inc,
     )
     return Response({"created_id": inc_id, **_dashboard_payload()}, status=status.HTTP_201_CREATED)
 
 
 @api_view(["POST"])
 def simulate_vehicle_alert(request):
+    user, err = _require_roles(request, ("COORDINATOR", "AMBULANCE", "ADMIN"))
+    if err:
+        return err
+
     data = request.data
     region = _get_active_region()
-    lat = float(data.get("latitude") or region["center"][0])
-    lng = float(data.get("longitude") or region["center"][1])
+    lat = _safe_float(data.get("latitude"), region["center"][0], -90.0, 90.0)
+    lng = _safe_float(data.get("longitude"), region["center"][1], -180.0, 180.0)
+    if lat is None or lng is None:
+        return Response({"error": "Invalid coordinates."}, status=status.HTTP_400_BAD_REQUEST)
+
     device_id = str(data.get("device_identifier") or "").strip() or f"DEMO-VEH-{uuid.uuid4().hex[:3].upper()}"
     impact_info = (
         str(data.get("impact_event_info") or "").strip()
@@ -326,19 +734,31 @@ def simulate_vehicle_alert(request):
         device_identifier=device_id,
         latitude=lat,
         longitude=lng,
-        impact_event_info=impact_info,
+        impact_event_info=impact_info[:180],
         incident=inc,
     )
     ResponseLog.objects.create(
         incident=inc,
+        actor=user,
         milestone="Alert received",
         notes=f"SIMULATED vehicle/mobile crash alert transmitted from {device_id}.",
+    )
+    _create_notification(
+        title=f"Simulated Vehicle Alert: {inc_id}",
+        message=f"Device {device_id} triggered telemetry alert near {inc.location}.",
+        severity="HIGH" if pred["suggested_priority"] == "HIGH" else "WARNING",
+        recipient_role="COORDINATOR",
+        incident=inc,
     )
     return Response({"created_id": inc_id, **_dashboard_payload()}, status=status.HTTP_201_CREATED)
 
 
 @api_view(["POST"])
 def run_cctv_detection(request):
+    user, err = _require_roles(request, ("COORDINATOR", "ADMIN"))
+    if err:
+        return err
+
     camera_id = request.data.get("camera_id")
     cam = CCTVCamera.objects.filter(camera_id=camera_id).first() or CCTVCamera.objects.first()
     video_file = request.FILES.get("video")
@@ -353,7 +773,7 @@ def run_cctv_detection(request):
         return Response({"created_id": None, "detection": detection, **_dashboard_payload()})
 
     summary = str(request.data.get("detection_summary") or "").strip()
-    video_name = str(request.data.get("video_name") or "prerecorded sample footage")
+    video_name = str(request.data.get("video_name") or (video_file.name if video_file else "prerecorded sample footage"))
     if not summary:
         summary = (
             f"Suspected visual event detected on {video_name} "
@@ -393,8 +813,16 @@ def run_cctv_detection(request):
     )
     ResponseLog.objects.create(
         incident=inc,
+        actor=user,
         milestone="Alert received",
         notes=f"Suspected visual event flagged at {cam.camera_id if cam else 'CAM-DEMO'}.",
+    )
+    _create_notification(
+        title=f"CCTV Visual Event Flagged: {inc_id}",
+        message=f"Camera {cam.camera_id if cam else 'DEMO'} at {inc.location} requires verification.",
+        severity="WARNING",
+        recipient_role="COORDINATOR",
+        incident=inc,
     )
     return Response(
         {"created_id": inc_id, "detection": detection, **_dashboard_payload()},
@@ -404,9 +832,13 @@ def run_cctv_detection(request):
 
 @api_view(["POST"])
 def verify_incident(request, incident_id):
+    user, err = _require_roles(request, ("COORDINATOR", "ADMIN"))
+    if err:
+        return err
+
     inc = get_object_or_404(Incident, incident_id=incident_id)
     decision = request.data.get("decision")
-    if decision not in ("VERIFIED", "REJECTED"):
+    if decision not in ("VERIFIED", "REJECTED", "NEEDS_REVIEW"):
         return Response({"error": "Invalid verification decision."}, status=400)
 
     inc.verification_status = decision
@@ -419,35 +851,122 @@ def verify_incident(request, incident_id):
         inc.response_status = "INCIDENT_VERIFIED"
         ResponseLog.objects.create(
             incident=inc,
+            actor=user,
             milestone="Incident reviewed",
-            notes=notes or "Reviewed by authorized coordinator.",
+            notes=notes or f"Reviewed by {user.username} ({user.role}).",
         )
         ResponseLog.objects.create(
             incident=inc,
+            actor=user,
             milestone="Incident verified",
             notes=(
-                f"Verified; coordinator set urgency to {urgency_override}."
+                f"Verified by {user.username}; urgency set to {urgency_override}."
                 if urgency_override
-                else "Verified for emergency coordination."
+                else f"Verified by {user.username} for emergency coordination."
             ),
+        )
+        _create_notification(
+            title=f"Incident Verified: {inc.incident_id}",
+            message=f"Verified by {user.username}. Ready for sample ambulance coordination.",
+            severity="HIGH" if (urgency_override or inc.ai_urgency_suggestion) == "HIGH" else "INFO",
+            recipient_role="AMBULANCE",
+            incident=inc,
+        )
+    elif decision == "NEEDS_REVIEW":
+        inc.response_status = "INCIDENT_REVIEWED"
+        ResponseLog.objects.create(
+            incident=inc,
+            actor=user,
+            milestone="Incident reviewed",
+            notes=notes or f"Flagged for further review by {user.username}.",
+        )
+        _create_notification(
+            title=f"Needs Further Review: {inc.incident_id}",
+            message=notes or f"{inc.incident_id} flagged for follow-up review.",
+            severity="WARNING",
+            recipient_role="COORDINATOR",
+            incident=inc,
         )
     else:
         inc.response_status = "INCIDENT_REVIEWED"
         ResponseLog.objects.create(
             incident=inc,
+            actor=user,
             milestone="Incident reviewed",
-            notes=notes or "Marked as false alert / rejected by coordinator.",
+            notes=notes or f"Marked as false alert / rejected by {user.username}.",
         )
     inc.save()
     return Response(_dashboard_payload())
 
 
 @api_view(["POST"])
-def assign_ambulance_and_update_status(request, incident_id):
+def link_duplicate_incident(request, incident_id):
+    user, err = _require_roles(request, ("COORDINATOR", "ADMIN"))
+    if err:
+        return err
+
     inc = get_object_or_404(Incident, incident_id=incident_id)
+    primary_id = str(request.data.get("duplicate_of_id") or "").strip()
+
+    if not primary_id:
+        inc.duplicate_of = None
+        inc.save()
+        ResponseLog.objects.create(
+            incident=inc,
+            actor=user,
+            milestone="Incident reviewed",
+            notes=f"Duplicate link cleared by {user.username}.",
+        )
+        return Response(_dashboard_payload())
+
+    if primary_id == inc.incident_id:
+        return Response({"error": "Cannot link an incident as a duplicate of itself."}, status=400)
+
+    primary = get_object_or_404(Incident, incident_id=primary_id)
+    inc.duplicate_of = primary
+    inc.verification_status = "REJECTED"
+    inc.response_status = "INCIDENT_REVIEWED"
+    inc.save()
+
+    ResponseLog.objects.create(
+        incident=inc,
+        actor=user,
+        milestone="Incident reviewed",
+        notes=f"Linked as duplicate of {primary.incident_id} by {user.username}.",
+    )
+    ResponseLog.objects.create(
+        incident=primary,
+        actor=user,
+        milestone="Incident reviewed",
+        notes=f"Duplicate report {inc.incident_id} ({inc.source}) merged into {primary.incident_id}.",
+    )
+    _create_notification(
+        title=f"Duplicate Linked: {inc.incident_id} -> {primary.incident_id}",
+        message=f"Coordinator linked {inc.incident_id} as a duplicate of {primary.incident_id}.",
+        severity="INFO",
+        recipient_role="COORDINATOR",
+        incident=primary,
+    )
+    return Response(_dashboard_payload())
+
+
+@api_view(["POST"])
+def assign_ambulance_and_update_status(request, incident_id):
     amb_id = request.data.get("ambulance_id")
     hosp_id = request.data.get("hospital_id")
     new_status = request.data.get("response_status")
+
+    # Coordinators/Admins can assign resources & update all statuses; Ambulance personnel can advance En route / Arrival
+    allowed = (
+        ("COORDINATOR", "AMBULANCE", "ADMIN")
+        if (not amb_id and not hosp_id and new_status in ("AMBULANCE_EN_ROUTE", "ARRIVAL_RECORDED"))
+        else ("COORDINATOR", "ADMIN")
+    )
+    user, err = _require_roles(request, allowed)
+    if err:
+        return err
+
+    inc = get_object_or_404(Incident, incident_id=incident_id)
 
     if amb_id:
         amb = get_object_or_404(Ambulance, ambulance_id=amb_id)
@@ -463,8 +982,16 @@ def assign_ambulance_and_update_status(request, incident_id):
         inc.response_status = "AMBULANCE_ASSIGNED"
         ResponseLog.objects.create(
             incident=inc,
+            actor=user,
             milestone="Ambulance assigned",
-            notes=f"Sample ambulance {amb.ambulance_id} assigned (demo simulation only).",
+            notes=f"Sample ambulance {amb.ambulance_id} assigned by {user.username} (demo simulation only).",
+        )
+        _create_notification(
+            title=f"Ambulance Assigned: {amb.ambulance_id} -> {inc.incident_id}",
+            message=f"{amb.ambulance_id} assigned to {inc.location} by {user.username}.",
+            severity="HIGH",
+            recipient_role="AMBULANCE",
+            incident=inc,
         )
 
     if hosp_id:
@@ -497,9 +1024,17 @@ def assign_ambulance_and_update_status(request, incident_id):
         if not inc.response_logs.filter(milestone=label).exists():
             ResponseLog.objects.create(
                 incident=inc,
+                actor=user,
                 milestone=label,
-                notes=f"Simulated status updated to {label}.",
+                notes=f"Status updated to {label} by {user.username} (demo simulation).",
             )
+        _create_notification(
+            title=f"Timeline Update ({inc.incident_id}): {label}",
+            message=f"{inc.location} updated to '{label}' by {user.username}.",
+            severity="INFO",
+            recipient_role="ALL",
+            incident=inc,
+        )
 
     inc.save()
     return Response(_dashboard_payload())
@@ -507,6 +1042,10 @@ def assign_ambulance_and_update_status(request, incident_id):
 
 @api_view(["POST"])
 def update_ambulance_status(request, ambulance_id):
+    user, err = _require_roles(request, ("AMBULANCE", "COORDINATOR", "ADMIN"))
+    if err:
+        return err
+
     amb = get_object_or_404(Ambulance, ambulance_id=ambulance_id)
     availability = request.data.get("availability")
     if availability not in ("Available", "Assigned", "En route", "Arrived"):
@@ -516,6 +1055,12 @@ def update_ambulance_status(request, ambulance_id):
     amb.save()
     if availability == "Available":
         Incident.objects.filter(assigned_ambulance=amb).update(assigned_ambulance=None)
+    _create_notification(
+        title=f"Fleet Status: {amb.ambulance_id} is {availability}",
+        message=f"Updated by {user.username} ({user.role}).",
+        severity="INFO",
+        recipient_role="COORDINATOR",
+    )
     return Response(_dashboard_payload())
 
 
@@ -523,7 +1068,15 @@ def update_ambulance_status(request, ambulance_id):
 def predict_ai_urgency(request):
     data = request.data
     vehicles = data.get("vehicles_involved")
-    veh_int = int(vehicles) if vehicles not in (None, "", "unknown") else None
+    veh_int = None
+    if vehicles not in (None, "", "unknown"):
+        try:
+            veh_int = int(vehicles)
+            if veh_int <= 0 or veh_int > 100:
+                return Response({"error": "vehicles_involved must be between 1 and 100."}, status=400)
+        except (TypeError, ValueError):
+            return Response({"error": "vehicles_involved must be an integer or blank."}, status=400)
+
     result = predict_urgency(
         source=data.get("source", "PUBLIC_REPORT"),
         event_type=data.get("event_type", "Road Collision"),
@@ -538,14 +1091,31 @@ def predict_ai_urgency(request):
 @api_view(["GET"])
 def nearby_hospitals(request, incident_id):
     inc = get_object_or_404(Incident, incident_id=incident_id)
-    results = []
-    for h in Hospital.objects.all():
-        results.append(
-            {
-                **HospitalSerializer(h).data,
-                "distance_km": _haversine_km(inc.latitude, inc.longitude, h.latitude, h.longitude),
-                "disclaimer": "Sample facility directory only; not live bed or ED availability.",
-            }
-        )
-    results.sort(key=lambda x: x["distance_km"])
-    return Response(results)
+    hospitals = list(Hospital.objects.all())
+    return Response(_compute_hospital_recommendations(inc, hospitals))
+
+
+@api_view(["GET"])
+def list_notifications(request):
+    items = Notification.objects.select_related("incident").all()[:30]
+    return Response({"notifications": NotificationSerializer(items, many=True).data})
+
+
+@api_view(["POST"])
+def mark_notification_read(request, notification_id):
+    _, err = _require_roles(request, ("COORDINATOR", "AMBULANCE", "ADMIN"))
+    if err:
+        return err
+    item = get_object_or_404(Notification, notification_id=notification_id)
+    item.is_read = True
+    item.save()
+    return Response(_dashboard_payload())
+
+
+@api_view(["POST"])
+def mark_all_notifications_read(request):
+    _, err = _require_roles(request, ("COORDINATOR", "AMBULANCE", "ADMIN"))
+    if err:
+        return err
+    Notification.objects.filter(is_read=False).update(is_read=True)
+    return Response(_dashboard_payload())

@@ -28,19 +28,24 @@ Road crash response is frequently delayed when victims are unconscious, bystande
 4. **Simulated Vehicle / Mobile Crash Alert (`VehicleAlertPage.tsx`):**
    - Simulates connected vehicle/smartphone crash payloads (`device_identifier`, coordinates, corridor preset, G-force/airbag event summary) explicitly labelled `SIMULATED` (`VEHICLE_ALERT`).
 
-### B. Centralized Coordinator Console & Decision Support
-5. **Centralized Incident Dashboard (`DashboardPage.tsx`):**
-   - 5 KPI summary cards (*Total Incidents*, *Pending Verification*, *Verified Incidents*, *Rejected Alerts*, *Response in Progress*).
-   - Real-time filtering by *Source*, *Verification Status*, *Urgency*, and *Date*, plus a **Chart.js** multi-source breakdown bar chart and one-click *Reset Demo Data*.
-6. **Human Verification & Sample Coordination (`IncidentManagementPage.tsx`):**
-   - Coordinator review workflow (*Verify Incident* / *Reject as False Alert*), optional human urgency override (`HIGH`, `MEDIUM`, `LOW`), assignment of `Available` `DEMO` ambulances, backend distance-ranked hospital linking, and interactive **6-stage Incident Timeline** (*Alert received → Incident reviewed → Incident verified → Ambulance assigned → Ambulance en route → Arrival recorded*).
-7. **AI Urgency Classification & Model Evaluation (`AiAnalysisPage.tsx` & `ml_pipeline/train_urgency_model.py`):**
-   - Compares **Random Forest Classifier** vs **Decision Tree Classifier** metrics (`Accuracy`, `Macro Precision`, `Macro Recall`, `Macro F1`, and `3x3` confusion matrices) alongside a **Chart.js** comparison chart and live feature prediction sandbox (`POST /api/ai/predict`).
+### B. Centralized Coordinator Console, RBAC & Decision Support
+5. **Role-Based Access Control (RBAC — Backend + UI):**
+   - Supports 4 authenticated/public roles enforced on the backend API (`PUBLIC`, `COORDINATOR`, `AMBULANCE`, `ADMIN`) via hashed Bearer tokens stored in memory (not `localStorage`).
+   - First-run Admin bootstrap (`POST /api/auth/bootstrap-admin`), Public registration (`POST /api/auth/register`), and Admin staff provisioning (`COORDINATOR`, `AMBULANCE`, `ADMIN`) via `AuthRoleModal.tsx`.
+6. **Centralized Incident Dashboard & Analytics (`DashboardPage.tsx`):**
+   - KPI summary cards (*Total Incidents*, *Pending Verification*, *Needs Further Review*, *Verified Incidents*, *Response in Progress*) plus database-backed delay metrics (*Avg Verification Delay*, *Avg Dispatch Delay*, *Avg Arrival Delay*, *Open >10m*, *Duplicates Linked*).
+   - Real-time filtering by *Source*, *Verification Status*, *Urgency*, and *Date*, plus **Chart.js** charts for *Incident Source Breakdown*, *Urgency Distribution*, and *Response Status Pipeline*.
+7. **Incident Verification & Duplicate Detection (`IncidentManagementPage.tsx`):**
+   - Coordinator review workflow (*Verify Incident*, *Needs Further Review*, *Reject as False Alert*), optional human urgency override (`HIGH`, `MEDIUM`, `LOW`), spatial/temporal/token similarity detection (`possible_duplicates`), and coordinator duplicate linking/unlinking (`POST /api/incidents/:id/link-duplicate`).
+   - Assignment of `Available` `DEMO` ambulances, backend facility-aware hospital recommendations, and interactive **6-stage Incident Timeline** (*Alert received → Incident reviewed → Incident verified → Ambulance assigned → Ambulance en route → Arrival recorded*).
+8. **AI Urgency Classification & Model Evaluation (`AiAnalysisPage.tsx` & `ml_pipeline/train_urgency_model.py`):**
+   - Compares **Random Forest Classifier** vs **Decision Tree Classifier** metrics (`Accuracy`, `Macro Precision`, `Macro Recall`, `Macro F1`, and `3x3` confusion matrices) explicitly labelled as **Preliminary Evaluation (24 total / 12 holdout rows)** alongside a **Chart.js** comparison chart and live feature prediction sandbox (`POST /api/ai/predict`) with contributing factors and safe handling of invalid/missing inputs.
    - Enforces non-clinical safeguards: missing/unknown fields (e.g., `impact_indicator = UNKNOWN` or `vehicles_involved = null`) are never auto-downgraded to `LOW`.
-8. **Ambulance Coordination (`AmbulanceCoordinationPage.tsx`), Hospital Information (`HospitalInformationPage.tsx`), Incident Map (`IncidentMapPage.tsx`), & Project Overview (`AboutProjectPage.tsx`):**
-   - Sample `DEMO` fleet status management (`Available`, `Assigned`, `En route`, `Arrived`).
-   - Backend Haversine distance ranking (`GET /api/incidents/:id/hospitals`) with explicit notice that hospital records are sample directories and **not** live bed/ED capacity.
-   - Multi-marker **Leaflet.js + OpenStreetMap** map (with an *Offline Grid* tile toggle) and live Hackathon Acceptance Checklist.
+9. **In-App Notifications, Ambulance Coordination, Hospital Recommendations & Incident Map:**
+   - Top-bar live **In-App Notifications** popover (`GET /api/notifications`, read / read-all actions) triggered by new reports, verifications, duplicate merges, ambulance assignments, and arrivals.
+   - Sample `DEMO` fleet status management (`Available`, `Assigned`, `En route`, `Arrived`) restricted to `AMBULANCE` / `COORDINATOR` / `ADMIN` roles.
+   - Backend facility-aware hospital recommendations (`GET /api/incidents/:id/hospitals`) computing straight-line `distance_km`, `estimated_travel_min`, `recommendation_score`, and `recommendation_reasons` with explicit notice that hospital records are sample directories and **not** live bed/ED capacity.
+   - Multi-marker **Leaflet.js + OpenStreetMap** map (with an *Offline Grid* tile toggle) displaying incidents, ambulances, hospitals, cameras, and manual click-to-pin fallback.
 
 ---
 
@@ -152,10 +157,9 @@ npm start        # Serves Express API + built frontend on port 3000
 # Terminal 1: Start Django REST + SQLite Backend on port 8000
 cd django_backend
 python -m venv venv
-source venv/bin/activate      # Windows: venv\Scripts\activate
+source venv/bin/activate      # Windows cmd: venv\Scripts\activate.bat
 pip install -r requirements.txt
 python ml_pipeline/train_urgency_model.py
-python manage.py makemigrations incidents
 python manage.py migrate
 python manage.py seed_demo --region bengaluru
 python manage.py runserver 8000
@@ -163,10 +167,17 @@ python manage.py runserver 8000
 
 ```bash
 # Terminal 2: Connect React Frontend directly to Django (from project root)
-npm install
+npm install --legacy-peer-deps
 VITE_API_BASE_URL=http://127.0.0.1:8000 npx vite --port 3000
 ```
-*(Windows PowerShell: `$env:VITE_API_BASE_URL="http://127.0.0.1:8000"; npx vite --port 3000`)*
+*(Windows cmd: `set VITE_API_BASE_URL=http://127.0.0.1:8000&& npx vite --port 3000`)*
+
+### Separate Production Deployment (React on Vercel + Django on Render/Railway/VPS)
+Vercel hosts static React assets (plus serverless Node routes, where local SQLite files are **ephemeral/not shared**). To run the Python Django backend in production with persistent SQLite storage:
+1. Deploy `django_backend/` as a Python Web Service (Render, Railway, or VPS) with a persistent disk mounted (e.g. `/var/data`), setting `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=False`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CORS_ALLOWED_ORIGINS=https://your-app.vercel.app`, and `DJANGO_SQLITE_PATH=/var/data/db.sqlite3`.
+2. Start Django with `gunicorn resqlink_project.wsgi:application --bind 0.0.0.0:$PORT`, run `python manage.py migrate && python manage.py seed_demo --region bengaluru`.
+3. In Vercel Project Settings → Environment Variables, set `VITE_API_BASE_URL=https://your-django-backend-url` and redeploy the frontend.
+4. On first visit, click **Sign In / Role** → **First-Run Admin Setup** to create the Admin account, then provision Coordinator and Ambulance accounts.
 
 ---
 
@@ -226,8 +237,9 @@ To maintain technical integrity for hackathon evaluation, the following are **no
 - **No Live OEM / Smartphone Crash APIs:** Vehicle and phone alerts are simulated locally (`SIMULATED`).
 - **No Live Government / Municipal CCTV Feeds:** Camera analysis runs only on prerecorded video files or demo sample clips; sudden traffic jams can trigger false positives and visual analysis cannot detect medical injuries.
 - **No Real Emergency Dispatch or Live Hospital Capacity:** Ambulances are `DEMO` simulation records and hospital lists are static sample directories—this system **does not** dispatch real 108/112 units or verify real-time hospital beds/ICU availability.
-- **No Live SMS/Email Gateway or Enforced Login Screen:** While a Django `User` model exists in `models.py`, the PoC UI does not enforce login/authentication or send real SMS/email alerts.
-- **No Response-Delay Regressor:** Only urgency classification (`HIGH`/`MEDIUM`/`LOW`) is implemented; historical delay regression is not included.
+- **Preliminary ML Dataset:** The urgency model metrics are preliminary results trained/tested on a small 24-row demonstration dataset (`12` holdout rows) and require real regional emergency datasets before operational use.
+- **No Live SMS/Email Gateway:** In-app notifications and role-based access are implemented (`PUBLIC`, `COORDINATOR`, `AMBULANCE`, `ADMIN`), while external SMS/WhatsApp/email dispatch is not connected.
+- **No Response-Delay Regressor:** Dashboard delay averages are computed from real logged incident timestamps in SQLite; predictive ML response-delay regression is not included.
 
 ---
 

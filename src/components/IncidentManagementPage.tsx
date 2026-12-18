@@ -5,7 +5,10 @@ import {
   Building2,
   CheckCircle2,
   Clock,
+  Copy,
   FileText,
+  HelpCircle,
+  Link2,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
@@ -14,10 +17,13 @@ import { apiUrl } from '../utils/api';
 import type {
   AmbulanceRecord,
   CCTVCameraRecord,
+  HospitalRecommendation,
   HospitalRecord,
   IncidentRecord,
   ResponseStatus,
   UrgencyPriority,
+  UserRole,
+  VerificationStatus,
 } from '../types/resqlink';
 
 interface IncidentManagementPageProps {
@@ -26,13 +32,16 @@ interface IncidentManagementPageProps {
   hospitals: HospitalRecord[];
   cameras: CCTVCameraRecord[];
   selectedIncidentId: string;
+  userRole: UserRole;
   onSelectIncident: (id: string) => void;
+  onOpenAuth: () => void;
   onVerify: (
     id: string,
-    decision: 'VERIFIED' | 'REJECTED',
+    decision: 'VERIFIED' | 'REJECTED' | 'NEEDS_REVIEW',
     notes?: string,
     urgencyOverride?: UrgencyPriority | null,
   ) => Promise<void>;
+  onLinkDuplicate: (id: string, duplicateOfId: string | null) => Promise<void>;
   onUpdateResponse: (
     id: string,
     payload: {
@@ -58,8 +67,11 @@ export function IncidentManagementPage({
   hospitals,
   cameras,
   selectedIncidentId,
+  userRole,
   onSelectIncident,
+  onOpenAuth,
   onVerify,
+  onLinkDuplicate,
   onUpdateResponse,
 }: IncidentManagementPageProps) {
   const incident =
@@ -69,27 +81,38 @@ export function IncidentManagementPage({
   const [urgencyOverride, setUrgencyOverride] = useState<'' | UrgencyPriority>('');
   const [selectedAmbId, setSelectedAmbId] = useState('');
   const [selectedHospId, setSelectedHospId] = useState('');
-  const [rankedHospitals, setRankedHospitals] = useState<
-    Array<HospitalRecord & { distance_km: number }>
-  >([]);
+  const [manualDuplicateTarget, setManualDuplicateTarget] = useState('');
+  const [rankedHospitals, setRankedHospitals] = useState<HospitalRecommendation[]>([]);
   const [busy, setBusy] = useState(false);
+
+  const isCoordinator = userRole === 'COORDINATOR' || userRole === 'ADMIN';
+  const isAmbulanceOrCoord = isCoordinator || userRole === 'AMBULANCE';
 
   useEffect(() => {
     if (!incident) return;
     setUrgencyOverride(incident.coordinator_urgency_override || '');
     setSelectedAmbId(incident.assigned_ambulance_id || '');
     setSelectedHospId(incident.selected_hospital_id || '');
+    setManualDuplicateTarget(incident.duplicate_of_id || '');
     setNotes('');
 
     let cancelled = false;
     fetch(apiUrl(`/api/incidents/${encodeURIComponent(incident.incident_id)}/hospitals`))
       .then((res) => (res.ok ? res.json() : Promise.reject()))
-      .then((list: Array<HospitalRecord & { distance_km: number }>) => {
+      .then((list: HospitalRecommendation[]) => {
         if (!cancelled) setRankedHospitals(list);
       })
       .catch(() => {
         if (!cancelled) {
-          setRankedHospitals(hospitals.map((h) => ({ ...h, distance_km: 0 })));
+          setRankedHospitals(
+            hospitals.map((h) => ({
+              ...h,
+              distance_km: 0,
+              estimated_travel_min: 0,
+              recommendation_score: 0,
+              recommendation_reasons: [],
+            })),
+          );
         }
       });
     return () => {
@@ -100,7 +123,7 @@ export function IncidentManagementPage({
   if (!incident) {
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
-        No incident records available. Use one of the three intake pages or reset demo data.
+        No incident records available. Use one of the intake pages or reset demo data.
       </div>
     );
   }
@@ -113,11 +136,13 @@ export function IncidentManagementPage({
       a.availability === 'Available' || a.ambulance_id === incident.assigned_ambulance_id,
   );
 
+  const selectedHospInfo = rankedHospitals.find((h) => h.hospital_id === selectedHospId) || rankedHospitals[0];
+
   const currentStageIndex = TIMELINE_STEPS.findIndex(
     (s) => s.status === incident.response_status,
   );
 
-  const handleVerifyDecision = async (decision: 'VERIFIED' | 'REJECTED') => {
+  const handleVerifyDecision = async (decision: Extract<VerificationStatus, 'VERIFIED' | 'REJECTED' | 'NEEDS_REVIEW'>) => {
     setBusy(true);
     try {
       await onVerify(
@@ -152,15 +177,24 @@ export function IncidentManagementPage({
     }
   };
 
+  const handleLinkDup = async (targetId: string | null) => {
+    setBusy(true);
+    try {
+      await onLinkDuplicate(incident.incident_id, targetId);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900">
-            Incident Verification & Coordination Console
+            Incident Verification, Duplicates &amp; Coordination Console
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
-            Human-in-the-loop verification, non-clinical urgency override, sample ambulance
+            Human-in-the-loop verification, duplicate linking, urgency override, sample ambulance
             assignment, and 6-stage response tracking.
           </p>
         </div>
@@ -184,12 +218,29 @@ export function IncidentManagementPage({
         </div>
       </div>
 
+      {!isCoordinator && (
+        <div className="bg-slate-900 text-white rounded-xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3">
+          <span>
+            Role <strong>{userRole}</strong> has read-only access to verification and resource
+            assignment. Sign in as a <strong>COORDINATOR</strong> or <strong>ADMIN</strong> to
+            verify, link duplicates, or assign ambulances.
+          </span>
+          <button
+            type="button"
+            onClick={onOpenAuth}
+            className="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-lg font-semibold"
+          >
+            Sign In / Switch Role
+          </button>
+        </div>
+      )}
+
       {/* Top Overview + Map */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-sm font-bold text-slate-900">
                   {incident.incident_id}
                 </span>
@@ -199,6 +250,11 @@ export function IncidentManagementPage({
                 {incident.is_simulated && (
                   <span className="text-[11px] font-semibold text-orange-700 bg-orange-50 border border-orange-200 px-2 py-0.5 rounded">
                     SIMULATED
+                  </span>
+                )}
+                {incident.duplicate_of_id && (
+                  <span className="text-[11px] font-semibold text-slate-700 bg-slate-200 px-2 py-0.5 rounded">
+                    DUPLICATE OF {incident.duplicate_of_id}
                   </span>
                 )}
               </div>
@@ -214,7 +270,9 @@ export function IncidentManagementPage({
                   ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                   : incident.verification_status === 'REJECTED'
                     ? 'bg-slate-100 text-slate-600 border border-slate-200'
-                    : 'bg-orange-50 text-orange-800 border border-orange-200'
+                    : incident.verification_status === 'NEEDS_REVIEW'
+                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                      : 'bg-orange-50 text-orange-800 border border-orange-200'
               }`}
             >
               {incident.verification_status.replace(/_/g, ' ')}
@@ -302,6 +360,109 @@ export function IncidentManagementPage({
         </div>
       </div>
 
+      {/* Duplicate Detection & Linking Panel */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <Copy className="w-4 h-4 text-orange-600" />
+            Duplicate Report Detection &amp; Coordinator Linking
+          </h2>
+          {incident.linked_duplicate_ids && incident.linked_duplicate_ids.length > 0 && (
+            <span className="font-mono bg-slate-100 px-2.5 py-1 rounded text-slate-800">
+              Linked duplicates merged here: {incident.linked_duplicate_ids.join(', ')}
+            </span>
+          )}
+        </div>
+
+        {incident.duplicate_of_id ? (
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
+            <span>
+              This report is linked as a duplicate of{' '}
+              <strong className="font-mono">{incident.duplicate_of_id}</strong>.
+            </span>
+            <button
+              type="button"
+              disabled={!isCoordinator || busy}
+              onClick={() => handleLinkDup(null)}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold disabled:opacity-50"
+            >
+              Unlink Duplicate
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <div className="lg:col-span-7 space-y-2">
+              {incident.possible_duplicates && incident.possible_duplicates.length > 0 ? (
+                incident.possible_duplicates.map((cand) => (
+                  <div
+                    key={cand.incident_id}
+                    className="p-3 bg-amber-50/70 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        <span className="font-mono">{cand.incident_id}</span> · {cand.source} ·{' '}
+                        <span className="text-amber-800">
+                          {Math.round(cand.similarity_score * 100)}% match
+                        </span>
+                      </div>
+                      <div className="text-slate-600">
+                        {cand.location} ({cand.reason})
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!isCoordinator || busy}
+                      onClick={() => handleLinkDup(cand.incident_id)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-semibold disabled:opacity-50"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      Link as Duplicate of {cand.incident_id}
+                    </button>
+                  </div>
+                ))
+              ) : (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-600">
+                  No automatic spatial/temporal duplicate candidates detected within 0.85 km and 90
+                  minutes.
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-5 flex items-end gap-2">
+              <div className="flex-1">
+                <label htmlFor="manual-dup-select" className="block font-medium text-slate-700 mb-1">
+                  Manual Duplicate Link
+                </label>
+                <select
+                  id="manual-dup-select"
+                  disabled={!isCoordinator || busy}
+                  value={manualDuplicateTarget}
+                  onChange={(e) => setManualDuplicateTarget(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+                >
+                  <option value="">-- Select Primary Incident --</option>
+                  {incidents
+                    .filter((item) => item.incident_id !== incident.incident_id)
+                    .map((item) => (
+                      <option key={item.incident_id} value={item.incident_id}>
+                        {item.incident_id} · {item.location}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={!isCoordinator || busy || !manualDuplicateTarget}
+                onClick={() => handleLinkDup(manualDuplicateTarget)}
+                className="px-3.5 py-2 bg-slate-900 text-white rounded-lg font-semibold disabled:opacity-50 whitespace-nowrap"
+              >
+                Link Selected
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Verification + AI Decision Support + Dispatch Coordination */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* AI Urgency & Verification Card */}
@@ -309,14 +470,14 @@ export function IncidentManagementPage({
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-slate-900" />
-              AI Urgency Suggestion & Coordinator Verification
+              AI Urgency Suggestion &amp; Coordinator Verification
             </h2>
             <span className="font-mono text-xs text-slate-600 tabular-nums">
               Confidence: {Math.round(incident.ai_analysis.confidence * 100)}%
             </span>
           </div>
 
-          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 flex items-start gap-2">
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-950 flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>{incident.ai_analysis.safeguard_note}</span>
           </div>
@@ -362,9 +523,10 @@ export function IncidentManagementPage({
                 </label>
                 <select
                   id="human-urgency-override"
+                  disabled={!isCoordinator}
                   value={urgencyOverride}
                   onChange={(e) => setUrgencyOverride(e.target.value as '' | UrgencyPriority)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
                 >
                   <option value="">
                     Keep AI Suggestion ({incident.ai_urgency_suggestion})
@@ -383,11 +545,12 @@ export function IncidentManagementPage({
                 </label>
                 <input
                   id="verification-notes"
+                  disabled={!isCoordinator}
                   type="text"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Caller callback confirmed / false alarm note"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                  placeholder="Caller callback confirmed / follow-up note"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
                 />
               </div>
             </div>
@@ -395,18 +558,27 @@ export function IncidentManagementPage({
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled={busy}
+                disabled={!isCoordinator || busy}
                 onClick={() => handleVerifyDecision('VERIFIED')}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 Verify Incident
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={!isCoordinator || busy}
+                onClick={() => handleVerifyDecision('NEEDS_REVIEW')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-100 border border-amber-300 hover:bg-amber-200 rounded-lg disabled:opacity-50"
+              >
+                <HelpCircle className="w-4 h-4" />
+                Needs Further Review
+              </button>
+              <button
+                type="button"
+                disabled={!isCoordinator || busy}
                 onClick={() => handleVerifyDecision('REJECTED')}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-50"
               >
                 <XCircle className="w-4 h-4" />
                 Reject as False Alert
@@ -420,7 +592,7 @@ export function IncidentManagementPage({
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
               <Ambulance className="w-4 h-4 text-orange-600" />
-              Sample Resource Coordination & Timeline
+              Sample Resource Coordination &amp; Timeline
             </h2>
             <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
               DEMO SIMULATION ONLY
@@ -437,9 +609,10 @@ export function IncidentManagementPage({
               </label>
               <select
                 id="assign-ambulance"
+                disabled={!isCoordinator}
                 value={selectedAmbId}
                 onChange={(e) => setSelectedAmbId(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
               >
                 <option value="">-- Select Available Sample Unit --</option>
                 {availableAmbulances.map((amb) => (
@@ -455,28 +628,38 @@ export function IncidentManagementPage({
                 htmlFor="select-hospital"
                 className="block font-medium text-slate-700 mb-1"
               >
-                Candidate Sample Hospital
+                Recommended Sample Hospital
               </label>
               <select
                 id="select-hospital"
+                disabled={!isCoordinator}
                 value={selectedHospId}
                 onChange={(e) => setSelectedHospId(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
               >
-                <option value="">-- Select Nearest Sample Hospital --</option>
+                <option value="">-- Select Recommended Sample Hospital --</option>
                 {rankedHospitals.map((h) => (
                   <option key={h.hospital_id} value={h.hospital_id}>
-                    {h.name} ({h.distance_km} km)
+                    {h.name} ({h.distance_km} km, ~{h.estimated_travel_min}m)
                   </option>
                 ))}
               </select>
             </div>
           </div>
 
+          {selectedHospInfo && selectedHospInfo.recommendation_reasons?.length > 0 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-[11px] text-slate-700">
+              <div className="font-semibold text-slate-900">
+                Top Hospital Rationale — {selectedHospInfo.name}:
+              </div>
+              <div className="mt-0.5">{selectedHospInfo.recommendation_reasons.join(' · ')}</div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              disabled={busy || (!selectedAmbId && !selectedHospId)}
+              disabled={!isCoordinator || busy || (!selectedAmbId && !selectedHospId)}
               onClick={handleAssignResources}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-50"
             >
@@ -506,13 +689,17 @@ export function IncidentManagementPage({
                 const matchedLog = incident.response_logs.find(
                   (l) => l.milestone === step.milestone,
                 );
+                const canClickStage =
+                  isCoordinator ||
+                  (isAmbulanceOrCoord &&
+                    (step.status === 'AMBULANCE_EN_ROUTE' || step.status === 'ARRIVAL_RECORDED'));
                 return (
                   <button
                     key={step.status}
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !canClickStage}
                     onClick={() => handleStageUpdate(step.status)}
-                    className={`text-left p-2.5 rounded-lg border text-xs transition-colors ${
+                    className={`text-left p-2.5 rounded-lg border text-xs transition-colors disabled:opacity-60 ${
                       completed
                         ? 'bg-slate-900 text-white border-slate-900'
                         : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -531,7 +718,9 @@ export function IncidentManagementPage({
                             hour: '2-digit',
                             minute: '2-digit',
                           })
-                        : 'Click to mark'}
+                        : canClickStage
+                          ? 'Click to mark'
+                          : 'Restricted'}
                     </div>
                   </button>
                 );

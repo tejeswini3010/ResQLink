@@ -6,9 +6,11 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Ambulance,
+  Bell,
   BrainCircuit,
   Building2,
   Camera,
+  CheckCheck,
   ClipboardCheck,
   FilePlus2,
   Globe,
@@ -16,11 +18,13 @@ import {
   Info,
   Languages,
   LayoutDashboard,
+  LogIn,
   Map,
   Menu,
   Radio,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Type,
   X,
 } from 'lucide-react';
@@ -35,6 +39,7 @@ import { AmbulanceCoordinationPage } from './components/AmbulanceCoordinationPag
 import { HospitalInformationPage } from './components/HospitalInformationPage';
 import { IncidentMapPage } from './components/IncidentMapPage';
 import { AboutProjectPage } from './components/AboutProjectPage';
+import { AuthRoleModal } from './components/AuthRoleModal';
 import { apiUrl } from './utils/api';
 import {
   INDIAN_LANGUAGES,
@@ -44,12 +49,16 @@ import {
 import type {
   AmbulanceAvailability,
   AmbulanceRecord,
+  AnalyticsSummary,
   CCTVCameraRecord,
   HospitalRecord,
   IncidentRecord,
   ModelMetricSummary,
+  NotificationRecord,
   ResponseStatus,
   UrgencyPriority,
+  UserProfile,
+  UserRole,
 } from './types/resqlink';
 
 type PageId =
@@ -80,12 +89,71 @@ interface DashboardPayload {
   ambulances: AmbulanceRecord[];
   hospitals: HospitalRecord[];
   cameras: CCTVCameraRecord[];
+  notifications?: NotificationRecord[];
+  analytics?: AnalyticsSummary;
   ai_metrics: ModelMetricSummary[];
 }
+
+interface AuthMePayload {
+  authenticated: boolean;
+  user: UserProfile | null;
+  effective_role: UserRole;
+  admin_claimed: boolean;
+  env_admin_passcode_configured: boolean;
+}
+
+const ROLE_PAGES: Record<UserRole, PageId[]> = {
+  PUBLIC: ['easy_help', 'public_report', 'hospital_information', 'incident_map', 'ai_analysis', 'about_project'],
+  AMBULANCE: [
+    'dashboard',
+    'ambulance_coordination',
+    'incident_management',
+    'incident_map',
+    'hospital_information',
+    'easy_help',
+    'public_report',
+    'about_project',
+  ],
+  COORDINATOR: [
+    'dashboard',
+    'incident_management',
+    'cctv_monitoring',
+    'vehicle_alert',
+    'ambulance_coordination',
+    'hospital_information',
+    'incident_map',
+    'ai_analysis',
+    'public_report',
+    'easy_help',
+    'about_project',
+  ],
+  ADMIN: [
+    'dashboard',
+    'incident_management',
+    'cctv_monitoring',
+    'vehicle_alert',
+    'ambulance_coordination',
+    'hospital_information',
+    'incident_map',
+    'ai_analysis',
+    'public_report',
+    'easy_help',
+    'about_project',
+  ],
+};
 
 export default function App() {
   const [activePage, setActivePage] = useState<PageId>('easy_help');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Authentication kept strictly in React memory (no token in localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [effectiveRole, setEffectiveRole] = useState<UserRole>('PUBLIC');
+  const [adminClaimed, setAdminClaimed] = useState(false);
+  const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
 
   const [lang, setLang] = useState<IndianLanguageCode>(() => {
     const saved = localStorage.getItem('resqlink_lang') as IndianLanguageCode | null;
@@ -104,6 +172,8 @@ export default function App() {
   const [ambulances, setAmbulances] = useState<AmbulanceRecord[]>([]);
   const [hospitals, setHospitals] = useState<HospitalRecord[]>([]);
   const [cameras, setCameras] = useState<CCTVCameraRecord[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | undefined>(undefined);
   const [aiMetrics, setAiMetrics] = useState<ModelMetricSummary[]>([]);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -120,6 +190,29 @@ export default function App() {
     document.documentElement.style.fontSize = largeText ? '18.5px' : '16px';
   }, [largeText]);
 
+  const authHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => {
+      const h: Record<string, string> = { ...(extra || {}) };
+      if (authToken) h.Authorization = `Bearer ${authToken}`;
+      return h;
+    },
+    [authToken],
+  );
+
+  const refreshAuthState = useCallback(async (tokenOverride?: string | null) => {
+    const tk = tokenOverride !== undefined ? tokenOverride : authToken;
+    const headers: Record<string, string> = {};
+    if (tk) headers.Authorization = `Bearer ${tk}`;
+    const res = await fetch(apiUrl('/api/auth/me'), { headers });
+    if (res.ok) {
+      const data = (await res.json()) as AuthMePayload;
+      setCurrentUser(data.user);
+      setEffectiveRole(data.effective_role || 'PUBLIC');
+      setAdminClaimed(Boolean(data.admin_claimed));
+      setEnvPasscodeConfigured(Boolean(data.env_admin_passcode_configured));
+    }
+  }, [authToken]);
+
   const applyPayload = useCallback((data: DashboardPayload, focusId?: string) => {
     if (data.region_id) setRegionId(data.region_id);
     if (data.center) setRegionCenter(data.center);
@@ -130,6 +223,8 @@ export default function App() {
     setAmbulances(data.ambulances);
     setHospitals(data.hospitals);
     setCameras(data.cameras);
+    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+    if (data.analytics) setAnalytics(data.analytics);
     setAiMetrics(data.ai_metrics);
     if (focusId) {
       setSelectedIncidentId(focusId);
@@ -146,38 +241,178 @@ export default function App() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(apiUrl('/api/dashboard'));
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
+      const [dashRes] = await Promise.all([
+        fetch(apiUrl('/api/dashboard'), { headers: authHeaders() }),
+        refreshAuthState().catch(() => {}),
+      ]);
+      const contentType = dashRes.headers.get('content-type') || '';
+      if (!dashRes.ok || !contentType.includes('application/json')) {
         throw new Error(
-          'Unable to reach ResQLink AI backend (/api/dashboard). Deploy full-stack with "npm run build && npm start" (node server.ts) or set VITE_API_BASE_URL to your live backend.',
+          'Unable to reach ResQLink AI backend (/api/dashboard). Start Django or Node server and check VITE_API_BASE_URL.',
         );
       }
-      const data = (await res.json()) as DashboardPayload;
+      const data = (await dashRes.json()) as DashboardPayload;
       applyPayload(data);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Network error loading dashboard.');
     } finally {
       setLoading(false);
     }
-  }, [applyPayload]);
+  }, [applyPayload, authHeaders, refreshAuthState]);
 
   useEffect(() => {
     fetchDashboard();
   }, [fetchDashboard]);
 
+  // Redirect to permitted home page if role changes and activePage is not allowed
+  useEffect(() => {
+    const allowed = ROLE_PAGES[effectiveRole] || ROLE_PAGES.PUBLIC;
+    if (!allowed.includes(activePage)) {
+      setActivePage(allowed[0]);
+    }
+  }, [effectiveRole, activePage]);
+
+  const handleLogin = async (payload: {
+    username?: string;
+    password?: string;
+    admin_passcode?: string;
+  }): Promise<string | null> => {
+    const res = await fetch(apiUrl('/api/auth/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      user?: UserProfile;
+      error?: string;
+    };
+    if (!res.ok || !data.token || !data.user) {
+      return data.error || 'Sign-in failed.';
+    }
+    setAuthToken(data.token);
+    setCurrentUser(data.user);
+    setEffectiveRole(data.user.role);
+    await refreshAuthState(data.token);
+    if (data.user.role !== 'PUBLIC') setActivePage('dashboard');
+    return null;
+  };
+
+  const handleRegister = async (payload: {
+    username: string;
+    password: string;
+    full_name: string;
+    phone: string;
+  }): Promise<string | null> => {
+    const res = await fetch(apiUrl('/api/auth/register'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      user?: UserProfile;
+      error?: string;
+    };
+    if (!res.ok || !data.token || !data.user) {
+      return data.error || 'Registration failed.';
+    }
+    setAuthToken(data.token);
+    setCurrentUser(data.user);
+    setEffectiveRole(data.user.role);
+    await refreshAuthState(data.token);
+    return null;
+  };
+
+  const handleBootstrapAdmin = async (payload: {
+    username: string;
+    password: string;
+    full_name: string;
+  }): Promise<string | null> => {
+    const res = await fetch(apiUrl('/api/auth/bootstrap-admin'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      user?: UserProfile;
+      error?: string;
+    };
+    if (!res.ok || !data.token || !data.user) {
+      return data.error || 'Admin initialization failed.';
+    }
+    setAuthToken(data.token);
+    setCurrentUser(data.user);
+    setEffectiveRole(data.user.role);
+    setAdminClaimed(true);
+    setActivePage('dashboard');
+    return null;
+  };
+
+  const handleLogout = async () => {
+    await fetch(apiUrl('/api/auth/logout'), {
+      method: 'POST',
+      headers: authHeaders(),
+    }).catch(() => {});
+    setAuthToken(null);
+    setCurrentUser(null);
+    setEffectiveRole('PUBLIC');
+    setActivePage('easy_help');
+    await refreshAuthState(null);
+  };
+
+  const handleFetchUsers = useCallback(async (): Promise<UserProfile[]> => {
+    const res = await fetch(apiUrl('/api/auth/users'), { headers: authHeaders() });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { users: UserProfile[] };
+    return data.users || [];
+  }, [authHeaders]);
+
+  const handleCreateUser = async (payload: {
+    username: string;
+    password: string;
+    role: UserRole;
+    full_name: string;
+    phone: string;
+  }): Promise<string | null> => {
+    const res = await fetch(apiUrl('/api/auth/users'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    return res.ok ? null : data.error || 'Failed to create user.';
+  };
+
+  const handleUpdateUserRole = async (
+    username: string,
+    role: UserRole,
+    isActive?: boolean,
+  ): Promise<string | null> => {
+    const res = await fetch(apiUrl(`/api/auth/users/${encodeURIComponent(username)}`), {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ role, ...(typeof isActive === 'boolean' ? { is_active: isActive } : {}) }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    return res.ok ? null : data.error || 'Failed to update user role.';
+  };
+
   const handleResetDemo = async (targetRegion?: string) => {
     setErrorMsg(null);
     const res = await fetch(apiUrl('/api/reset'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ regionId: targetRegion || regionId }),
     });
     if (res.ok) {
       const data = (await res.json()) as DashboardPayload;
       applyPayload(data, data.incidents[0]?.incident_id);
     } else {
-      setErrorMsg('Failed to switch region or reset backend SQLite database.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Administrator role required to reset database or switch corridor.');
+      if (res.status === 401) setAuthModalOpen(true);
     }
   };
 
@@ -198,7 +433,7 @@ export default function App() {
     setErrorMsg(null);
     const res = await fetch(apiUrl('/api/reports/public'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -220,11 +455,13 @@ export default function App() {
     setErrorMsg(null);
     const res = await fetch(apiUrl('/api/cctv/detect'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      setErrorMsg('Failed to record CCTV suspected-event alert.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Coordinator or Admin sign-in required for CCTV detection intake.');
+      if (res.status === 401) setAuthModalOpen(true);
       return null;
     }
     const data = (await res.json()) as DashboardPayload & { created_id: string };
@@ -244,11 +481,13 @@ export default function App() {
     setErrorMsg(null);
     const res = await fetch(apiUrl('/api/alerts/vehicle'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      setErrorMsg('Failed to transmit simulated vehicle crash alert.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Authorized staff sign-in required to simulate vehicle alerts.');
+      if (res.status === 401) setAuthModalOpen(true);
       return null;
     }
     const data = (await res.json()) as DashboardPayload & { created_id: string };
@@ -258,14 +497,14 @@ export default function App() {
 
   const handleVerifyIncident = async (
     id: string,
-    decision: 'VERIFIED' | 'REJECTED',
+    decision: 'VERIFIED' | 'REJECTED' | 'NEEDS_REVIEW',
     notes?: string,
     urgencyOverride?: UrgencyPriority | null,
   ) => {
     setErrorMsg(null);
     const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}/verify`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         decision,
         notes,
@@ -276,7 +515,26 @@ export default function App() {
       const data = (await res.json()) as DashboardPayload;
       applyPayload(data, id);
     } else {
-      setErrorMsg('Failed to update verification status.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Coordinator or Admin sign-in required to update verification.');
+      if (res.status === 401) setAuthModalOpen(true);
+    }
+  };
+
+  const handleLinkDuplicate = async (id: string, duplicateOfId: string | null) => {
+    setErrorMsg(null);
+    const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}/link-duplicate`), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ duplicate_of_id: duplicateOfId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as DashboardPayload;
+      applyPayload(data, id);
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Coordinator or Admin sign-in required to link duplicates.');
+      if (res.status === 401) setAuthModalOpen(true);
     }
   };
 
@@ -291,14 +549,16 @@ export default function App() {
     setErrorMsg(null);
     const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}/response`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (res.ok) {
       const data = (await res.json()) as DashboardPayload;
       applyPayload(data, id);
     } else {
-      setErrorMsg('Failed to update response coordination status.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Authorized role required to update response status.');
+      if (res.status === 401) setAuthModalOpen(true);
     }
   };
 
@@ -309,18 +569,34 @@ export default function App() {
     setErrorMsg(null);
     const res = await fetch(apiUrl(`/api/ambulances/${encodeURIComponent(ambulanceId)}/status`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ availability }),
     });
     if (res.ok) {
       const data = (await res.json()) as DashboardPayload;
       applyPayload(data);
     } else {
-      setErrorMsg('Failed to update sample ambulance status.');
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setErrorMsg(err.error || 'Ambulance/Coordinator/Admin role required to update fleet status.');
+      if (res.status === 401) setAuthModalOpen(true);
     }
   };
 
-  const NAV_ITEMS: Array<{
+  const handleMarkNotifRead = async (id?: string) => {
+    const endpoint = id ? `/api/notifications/${encodeURIComponent(id)}/read` : '/api/notifications/read-all';
+    const res = await fetch(apiUrl(endpoint), {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as DashboardPayload;
+      applyPayload(data);
+    } else if (res.status === 401) {
+      setAuthModalOpen(true);
+    }
+  };
+
+  const ALL_NAV_ITEMS: Array<{
     id: PageId;
     label: string;
     icon: typeof LayoutDashboard;
@@ -338,15 +614,20 @@ export default function App() {
     { id: 'about_project', label: t.navLabels.about_project, icon: Info },
   ];
 
+  const allowedPages = ROLE_PAGES[effectiveRole] || ROLE_PAGES.PUBLIC;
+  const NAV_ITEMS = ALL_NAV_ITEMS.filter((item) => allowedPages.includes(item.id));
+
   const activeRegion = regions.find((r) => r.id === regionId);
   const pendingCount = incidents.filter(
-    (i) => i.verification_status === 'PENDING_VERIFICATION',
+    (i) => i.verification_status === 'PENDING_VERIFICATION' || i.verification_status === 'NEEDS_REVIEW',
   ).length;
+  const unreadNotifs = notifications.filter((n) => !n.is_read).length;
   const activeNav = NAV_ITEMS.find((item) => item.id === activePage) || NAV_ITEMS[0];
 
   const navigate = (page: PageId) => {
     setActivePage(page);
     setMobileMenuOpen(false);
+    setNotifOpen(false);
   };
 
   return (
@@ -398,13 +679,19 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
-          <div className="font-semibold text-slate-200">
-            SQLite Connected · {activeRegion?.state || 'India'}
+        <div className="p-4 border-t border-slate-800 text-[11px] text-slate-400 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-slate-200">Role: {effectiveRole}</span>
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="text-orange-400 hover:underline font-semibold"
+            >
+              {currentUser ? 'Account' : 'Sign In'}
+            </button>
           </div>
           <p className="leading-relaxed">
-            Django REST backend in{' '}
-            <code className="font-mono text-slate-300">/django_backend/</code>.
+            SQLite Connected · {activeRegion?.state || 'India'}
           </p>
         </div>
       </aside>
@@ -458,7 +745,7 @@ export default function App() {
 
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+        <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 relative">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -470,9 +757,9 @@ export default function App() {
             </button>
             <div>
               <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
-                India Multi-Language · SQLite Unified Incident DB
+                India Multi-Language · Role: {effectiveRole}
               </div>
-              <div className="text-sm font-bold text-slate-900">{activeNav.label}</div>
+              <div className="text-sm font-bold text-slate-900">{activeNav?.label}</div>
             </div>
           </div>
 
@@ -491,9 +778,15 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => navigate('dashboard')}
+                onClick={() => {
+                  if (effectiveRole === 'PUBLIC') {
+                    setAuthModalOpen(true);
+                  } else {
+                    navigate('dashboard');
+                  }
+                }}
                 className={`px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-                  activePage !== 'easy_help'
+                  activePage !== 'easy_help' && effectiveRole !== 'PUBLIC'
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-700 hover:text-slate-900'
                 }`}
@@ -518,7 +811,7 @@ export default function App() {
               </select>
             </label>
 
-            {regions.length > 0 && (
+            {regions.length > 0 && effectiveRole === 'ADMIN' && (
               <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs">
                 <Globe className="w-3.5 h-3.5 text-slate-700 shrink-0" />
                 <select
@@ -550,14 +843,121 @@ export default function App() {
               {largeText ? 'A+ On' : t.largeTextBtn}
             </button>
 
+            {/* Notifications Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-label="Toggle in-app notifications"
+                className="relative inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                {unreadNotifs > 0 && (
+                  <span className="font-mono text-[10px] font-bold bg-red-600 text-white px-1.5 py-0.2 rounded-full tabular-nums">
+                    {unreadNotifs}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-xl z-40 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between text-xs">
+                    <span className="font-bold text-slate-900">
+                      Notifications ({unreadNotifs} unread)
+                    </span>
+                    {effectiveRole !== 'PUBLIC' && unreadNotifs > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleMarkNotifRead()}
+                        className="inline-flex items-center gap-1 text-orange-600 font-semibold hover:underline"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 text-xs">
+                    {notifications.length === 0 ? (
+                      <div className="p-4 text-center text-slate-500">No notifications yet.</div>
+                    ) : (
+                      notifications.map((n) => (
+                        <div
+                          key={n.notification_id}
+                          className={`p-3 space-y-1 ${n.is_read ? 'bg-white' : 'bg-orange-50/50'}`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-semibold text-slate-900">{n.title}</span>
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ${
+                                n.severity === 'HIGH'
+                                  ? 'bg-red-100 text-red-800'
+                                  : n.severity === 'WARNING'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {n.severity}
+                            </span>
+                          </div>
+                          <p className="text-slate-600">{n.message}</p>
+                          <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                            <span>
+                              {new Date(n.created_at).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              {n.incident_id && effectiveRole !== 'PUBLIC' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedIncidentId(n.incident_id!);
+                                    navigate('incident_management');
+                                  }}
+                                  className="text-slate-800 font-semibold hover:underline"
+                                >
+                                  Inspect
+                                </button>
+                              )}
+                              {!n.is_read && effectiveRole !== 'PUBLIC' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMarkNotifRead(n.notification_id)}
+                                  className="text-orange-600 font-semibold hover:underline"
+                                >
+                                  Mark read
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
-              onClick={() => handleResetDemo()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+              onClick={() => setAuthModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg whitespace-nowrap shrink-0"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset
+              {currentUser ? <ShieldCheck className="w-3.5 h-3.5 text-orange-400" /> : <LogIn className="w-3.5 h-3.5" />}
+              {currentUser ? `${currentUser.username} (${effectiveRole})` : 'Role Sign In'}
             </button>
+
+            {effectiveRole === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => handleResetDemo()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset
+              </button>
+            )}
           </div>
         </header>
 
@@ -597,6 +997,8 @@ export default function App() {
               {activePage === 'dashboard' && (
                 <DashboardPage
                   incidents={incidents}
+                  analytics={analytics}
+                  userRole={effectiveRole}
                   onViewDetails={(id) => {
                     setSelectedIncidentId(id);
                     navigate('incident_management');
@@ -611,7 +1013,9 @@ export default function App() {
                   lang={lang}
                   regionCenter={regionCenter}
                   onSubmitReport={handleSubmitPublicReport}
-                  onOpenDashboard={() => navigate('dashboard')}
+                  onOpenDashboard={() =>
+                    navigate(effectiveRole === 'PUBLIC' ? 'incident_map' : 'dashboard')
+                  }
                 />
               )}
 
@@ -638,8 +1042,11 @@ export default function App() {
                   hospitals={hospitals}
                   cameras={cameras}
                   selectedIncidentId={selectedIncidentId}
+                  userRole={effectiveRole}
                   onSelectIncident={setSelectedIncidentId}
+                  onOpenAuth={() => setAuthModalOpen(true)}
                   onVerify={handleVerifyIncident}
+                  onLinkDuplicate={handleLinkDuplicate}
                   onUpdateResponse={handleUpdateResponse}
                 />
               )}
@@ -650,6 +1057,7 @@ export default function App() {
                 <AmbulanceCoordinationPage
                   ambulances={ambulances}
                   incidents={incidents}
+                  userRole={effectiveRole}
                   onAssignAmbulance={handleUpdateResponse}
                   onUpdateAmbulanceStatus={handleUpdateAmbulanceStatus}
                 />
@@ -672,16 +1080,33 @@ export default function App() {
                   cameras={cameras}
                   selectedIncidentId={selectedIncidentId}
                   regionCenter={regionCenter}
+                  userRole={effectiveRole}
                   onSelectIncident={setSelectedIncidentId}
                   onUpdateStatus={handleUpdateResponse}
                 />
               )}
 
-              {activePage === 'about_project' && <AboutProjectPage incidents={incidents} />}
+              {activePage === 'about_project' && <AboutProjectPage />}
             </>
           )}
         </main>
       </div>
+
+      <AuthRoleModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        currentUser={currentUser}
+        effectiveRole={effectiveRole}
+        adminClaimed={adminClaimed}
+        envPasscodeConfigured={envPasscodeConfigured}
+        onLogin={handleLogin}
+        onRegister={handleRegister}
+        onBootstrapAdmin={handleBootstrapAdmin}
+        onLogout={handleLogout}
+        onFetchUsers={handleFetchUsers}
+        onCreateUser={handleCreateUser}
+        onUpdateUserRole={handleUpdateUserRole}
+      />
     </div>
   );
 }

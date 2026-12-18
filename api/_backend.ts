@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'os';
@@ -13,13 +14,19 @@ import type {
   AIUrgencyResult,
   AmbulanceAvailability,
   AmbulanceRecord,
+  AnalyticsSummary,
   CCTVCameraRecord,
+  DuplicateCandidate,
+  HospitalRecommendation,
   HospitalRecord,
   IncidentRecord,
   IncidentSourceType,
+  NotificationRecord,
   ResponseLogItem,
   ResponseStatus,
   UrgencyPriority,
+  UserProfile,
+  UserRole,
   VerificationStatus,
 } from '../src/types/resqlink.ts';
 
@@ -59,6 +66,24 @@ function initSchema() {
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_users (
+      username TEXT PRIMARY KEY,
+      password_hash TEXT NOT NULL,
+      first_name TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'PUBLIC',
+      phone TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_tokens (
+      token_key TEXT PRIMARY KEY,
+      username TEXT NOT NULL REFERENCES auth_users(username) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS incidents_cctvcamera (
@@ -120,6 +145,7 @@ function initSchema() {
       response_status TEXT NOT NULL,
       assigned_ambulance_id TEXT REFERENCES incidents_ambulance(ambulance_id) ON DELETE SET NULL,
       selected_hospital_id TEXT REFERENCES incidents_hospital(hospital_id) ON DELETE SET NULL,
+      duplicate_of_id TEXT REFERENCES incidents_incident(incident_id) ON DELETE SET NULL,
       is_simulated INTEGER NOT NULL DEFAULT 0,
       is_demo INTEGER NOT NULL DEFAULT 1,
       timestamp TEXT NOT NULL
@@ -144,7 +170,113 @@ function initSchema() {
       notes TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS incidents_notification (
+      notification_id TEXT PRIMARY KEY,
+      recipient_role TEXT NOT NULL DEFAULT 'ALL',
+      incident_id TEXT REFERENCES incidents_incident(incident_id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'INFO',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  // Safe migration for pre-existing local SQLite databases missing duplicate_of_id
+  const cols = db.prepare('PRAGMA table_info(incidents_incident)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'duplicate_of_id')) {
+    db.exec(
+      'ALTER TABLE incidents_incident ADD COLUMN duplicate_of_id TEXT REFERENCES incidents_incident(incident_id) ON DELETE SET NULL',
+    );
+  }
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function issueToken(username: string): string {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const now = new Date();
+  const exp = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  db.prepare(
+    'INSERT INTO auth_tokens (token_key, username, expires_at, created_at) VALUES (?, ?, ?, ?)',
+  ).run(token, username, exp.toISOString(), now.toISOString());
+  return token;
+}
+
+function resolveUser(req: express.Request): UserProfile | null {
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  const tokenKey = auth.slice(7).trim();
+  if (!tokenKey) return null;
+  const row = db
+    .prepare(
+      `SELECT u.username, u.first_name, u.email, u.role, u.phone, u.is_active, t.expires_at
+       FROM auth_tokens t
+       JOIN auth_users u ON u.username = t.username
+       WHERE t.token_key = ?`,
+    )
+    .get(tokenKey) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  if (!Boolean(row.is_active) || new Date(String(row.expires_at)).getTime() <= Date.now()) {
+    return null;
+  }
+  return {
+    username: String(row.username),
+    first_name: String(row.first_name),
+    email: String(row.email),
+    role: String(row.role) as UserRole,
+    phone: String(row.phone),
+    is_active: Boolean(row.is_active),
+  };
+}
+
+function requireRoles(
+  req: express.Request,
+  res: express.Response,
+  allowed: UserRole[],
+): UserProfile | null {
+  const user = resolveUser(req);
+  if (!user) {
+    res.status(401).json({
+      error: 'Authentication required. Sign in with an authorized role account.',
+    });
+    return null;
+  }
+  if (!allowed.includes(user.role)) {
+    res.status(403).json({
+      error: `Role '${user.role}' is not permitted for this action. Required: ${allowed.join(', ')}.`,
+    });
+    return null;
+  }
+  return user;
+}
+
+function createNotification(
+  title: string,
+  message: string,
+  severity: 'INFO' | 'WARNING' | 'HIGH' = 'INFO',
+  recipientRole = 'ALL',
+  incidentId: string | null = null,
+) {
+  const id = `NTF-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  db.prepare(
+    `INSERT INTO incidents_notification (notification_id, recipient_role, incident_id, title, message, severity, is_read, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run(id, recipientRole, incidentId, title.slice(0, 140), message, severity, new Date().toISOString());
 }
 
 function seedRegionSqlite(regionId: IndiaRegionId = 'bengaluru') {
@@ -153,6 +285,7 @@ function seedRegionSqlite(regionId: IndiaRegionId = 'bengaluru') {
   db.exec('BEGIN');
   try {
     db.exec(`
+      DELETE FROM incidents_notification;
       DELETE FROM incidents_responselog;
       DELETE FROM incidents_vehiclealert;
       DELETE FROM incidents_incident;
@@ -170,15 +303,7 @@ function seedRegionSqlite(regionId: IndiaRegionId = 'bengaluru') {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
     for (const c of region.cameras) {
-      insCam.run(
-        c.camera_id,
-        c.name,
-        c.location,
-        c.latitude,
-        c.longitude,
-        c.road_type,
-        c.is_active ? 1 : 0,
-      );
+      insCam.run(c.camera_id, c.name, c.location, c.latitude, c.longitude, c.road_type, c.is_active ? 1 : 0);
     }
 
     const insHosp = db.prepare(`
@@ -225,8 +350,8 @@ function seedRegionSqlite(regionId: IndiaRegionId = 'bengaluru') {
         evidence_image_name, evidence_image_url, camera_id, device_identifier,
         ai_urgency_suggestion, ai_analysis_json, coordinator_urgency_override,
         verification_status, response_status, assigned_ambulance_id, selected_hospital_id,
-        is_simulated, is_demo, timestamp
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duplicate_of_id, is_simulated, is_demo, timestamp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
     `);
 
     const insLog = db.prepare(`
@@ -275,6 +400,24 @@ function seedRegionSqlite(regionId: IndiaRegionId = 'bengaluru') {
 
       for (const l of raw.response_logs) {
         insLog.run(l.id, raw.incident_id, l.milestone, l.notes, l.created_at);
+      }
+
+      if (raw.verification_status === 'PENDING_VERIFICATION') {
+        createNotification(
+          `Pending Verification: ${raw.incident_id}`,
+          `${raw.source.replace('_', ' ')} flagged near ${raw.location}.`,
+          analysis.suggested_priority === 'HIGH' ? 'HIGH' : 'WARNING',
+          'COORDINATOR',
+          raw.incident_id,
+        );
+      } else if (raw.assigned_ambulance_id) {
+        createNotification(
+          `Ambulance ${raw.assigned_ambulance_id} Assigned (${raw.incident_id})`,
+          `Sample unit ${raw.assigned_ambulance_id} linked to ${raw.location}.`,
+          'INFO',
+          'AMBULANCE',
+          raw.incident_id,
+        );
       }
     }
 
@@ -351,6 +494,66 @@ function queryAmbulances(): AmbulanceRecord[] {
   }));
 }
 
+function tokenize(text: string): Set<string> {
+  const matches = (text || '').toLowerCase().match(/[a-z0-9]{3,}/g) || [];
+  return new Set(matches);
+}
+
+function computeDuplicates(incidents: IncidentRecord[]): void {
+  const linkedMap = new Map<string, string[]>();
+  for (const inc of incidents) {
+    if (inc.duplicate_of_id) {
+      const list = linkedMap.get(inc.duplicate_of_id) || [];
+      list.push(inc.incident_id);
+      linkedMap.set(inc.duplicate_of_id, list);
+    }
+  }
+
+  for (const target of incidents) {
+    target.linked_duplicate_ids = linkedMap.get(target.incident_id) || [];
+    const tTokens = tokenize(`${target.location} ${target.description} ${target.category}`);
+    const tTime = new Date(target.timestamp).getTime();
+    const candidates: DuplicateCandidate[] = [];
+
+    for (const other of incidents) {
+      if (other.incident_id === target.incident_id || other.verification_status === 'REJECTED') {
+        continue;
+      }
+      const distKm = haversineKm(target.latitude, target.longitude, other.latitude, other.longitude);
+      const timeDiffMin = Math.abs(tTime - new Date(other.timestamp).getTime()) / 60000;
+      if (distKm > 0.85 || timeDiffMin > 90) continue;
+
+      const oTokens = tokenize(`${other.location} ${other.description} ${other.category}`);
+      const unionSize = new Set([...tTokens, ...oTokens]).size;
+      let overlap = 0;
+      tTokens.forEach((tk) => {
+        if (oTokens.has(tk)) overlap += 1;
+      });
+      const textSim = unionSize > 0 ? overlap / unionSize : 0;
+
+      const distScore = Math.max(0, 1 - distKm / 0.85);
+      const timeScore = Math.max(0, 1 - timeDiffMin / 90);
+      const score = Number((distScore * 0.5 + timeScore * 0.25 + textSim * 0.25).toFixed(2));
+      if (score >= 0.45) {
+        const reasons = [`${distKm} km apart`, `${Math.round(timeDiffMin)} min apart`];
+        if (textSim >= 0.2) reasons.push('overlapping corridor/incident details');
+        candidates.push({
+          incident_id: other.incident_id,
+          source: other.source,
+          location: other.location,
+          verification_status: other.verification_status,
+          distance_km: distKm,
+          time_diff_min: Math.round(timeDiffMin),
+          similarity_score: score,
+          reason: reasons.join(', '),
+        });
+      }
+    }
+    candidates.sort((a, b) => b.similarity_score - a.similarity_score);
+    target.possible_duplicates = candidates.slice(0, 3);
+  }
+}
+
 function queryIncidents(): IncidentRecord[] {
   const incRows = db
     .prepare('SELECT * FROM incidents_incident ORDER BY timestamp DESC')
@@ -372,7 +575,7 @@ function queryIncidents(): IncidentRecord[] {
     logsByInc.set(incId, list);
   }
 
-  return incRows.map((r) => ({
+  const list: IncidentRecord[] = incRows.map((r) => ({
     incident_id: String(r.incident_id),
     source: r.source as IncidentSourceType,
     location: String(r.location),
@@ -398,16 +601,119 @@ function queryIncidents(): IncidentRecord[] {
     response_status: r.response_status as ResponseStatus,
     assigned_ambulance_id: r.assigned_ambulance_id ? String(r.assigned_ambulance_id) : null,
     selected_hospital_id: r.selected_hospital_id ? String(r.selected_hospital_id) : null,
+    duplicate_of_id: r.duplicate_of_id ? String(r.duplicate_of_id) : null,
+    linked_duplicate_ids: [],
+    possible_duplicates: [],
     is_simulated: Boolean(r.is_simulated),
     is_demo: Boolean(r.is_demo),
     timestamp: String(r.timestamp),
     response_logs: logsByInc.get(String(r.incident_id)) || [],
   }));
+
+  computeDuplicates(list);
+  return list;
+}
+
+function queryNotifications(): NotificationRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM incidents_notification ORDER BY created_at DESC LIMIT 25')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    notification_id: String(r.notification_id),
+    recipient_role: String(r.recipient_role),
+    incident_id: r.incident_id ? String(r.incident_id) : null,
+    title: String(r.title),
+    message: String(r.message),
+    severity: String(r.severity) as NotificationRecord['severity'],
+    is_read: Boolean(r.is_read),
+    created_at: String(r.created_at),
+  }));
+}
+
+function computeAnalytics(incidents: IncidentRecord[]): AnalyticsSummary {
+  const by_source: Record<IncidentSourceType, number> = {
+    CCTV_ALERT: 0,
+    VEHICLE_ALERT: 0,
+    PUBLIC_REPORT: 0,
+  };
+  const by_urgency: Record<UrgencyPriority, number> = { HIGH: 0, MEDIUM: 0, LOW: 0 };
+  const by_verification: Record<VerificationStatus, number> = {
+    PENDING_VERIFICATION: 0,
+    NEEDS_REVIEW: 0,
+    VERIFIED: 0,
+    REJECTED: 0,
+  };
+  const by_response: Record<ResponseStatus, number> = {
+    ALERT_RECEIVED: 0,
+    INCIDENT_REVIEWED: 0,
+    INCIDENT_VERIFIED: 0,
+    AMBULANCE_ASSIGNED: 0,
+    AMBULANCE_EN_ROUTE: 0,
+    ARRIVAL_RECORDED: 0,
+  };
+
+  const verDelays: number[] = [];
+  const assignDelays: number[] = [];
+  const arrivalDelays: number[] = [];
+  let duplicates_linked = 0;
+  let pending_over_10m = 0;
+  const nowMs = Date.now();
+
+  for (const inc of incidents) {
+    by_source[inc.source] = (by_source[inc.source] || 0) + 1;
+    const effU = inc.coordinator_urgency_override || inc.ai_urgency_suggestion;
+    by_urgency[effU] = (by_urgency[effU] || 0) + 1;
+    by_verification[inc.verification_status] = (by_verification[inc.verification_status] || 0) + 1;
+    by_response[inc.response_status] = (by_response[inc.response_status] || 0) + 1;
+
+    if (inc.duplicate_of_id) duplicates_linked += 1;
+    const t0 = new Date(
+      inc.response_logs.find((l) => l.milestone === 'Alert received')?.created_at || inc.timestamp,
+    ).getTime();
+
+    if (
+      (inc.verification_status === 'PENDING_VERIFICATION' ||
+        inc.verification_status === 'NEEDS_REVIEW') &&
+      nowMs - t0 >= 600000
+    ) {
+      pending_over_10m += 1;
+    }
+
+    const verLog = inc.response_logs.find((l) => l.milestone === 'Incident verified');
+    if (verLog) {
+      verDelays.push(Math.max(0, (new Date(verLog.created_at).getTime() - t0) / 60000));
+    }
+    const assignLog = inc.response_logs.find((l) => l.milestone === 'Ambulance assigned');
+    if (assignLog) {
+      assignDelays.push(Math.max(0, (new Date(assignLog.created_at).getTime() - t0) / 60000));
+    }
+    const arrivalLog = inc.response_logs.find((l) => l.milestone === 'Arrival recorded');
+    if (arrivalLog) {
+      arrivalDelays.push(Math.max(0, (new Date(arrivalLog.created_at).getTime() - t0) / 60000));
+    }
+  }
+
+  const avg = (arr: number[]) =>
+    arr.length ? Number((arr.reduce((s, n) => s + n, 0) / arr.length).toFixed(1)) : 0;
+
+  return {
+    total_incidents: incidents.length,
+    by_source,
+    by_urgency,
+    by_verification,
+    by_response,
+    duplicates_linked,
+    pending_over_10m,
+    avg_verification_delay_min: avg(verDelays),
+    avg_assignment_delay_min: avg(assignDelays),
+    avg_arrival_delay_min: avg(arrivalDelays),
+  };
 }
 
 function payload() {
   const regionId = getActiveRegionId();
   const region = INDIA_REGIONS[regionId];
+  const incidents = queryIncidents();
   return {
     region_id: region.id,
     center: region.center,
@@ -417,12 +723,89 @@ function payload() {
       state: r.state,
       center: r.center,
     })),
-    incidents: queryIncidents(),
+    incidents,
     ambulances: queryAmbulances(),
     hospitals: queryHospitals(),
     cameras: queryCameras(),
+    notifications: queryNotifications(),
+    analytics: computeAnalytics(incidents),
     ai_metrics: evaluateUrgencyTestSet(),
   };
+}
+
+function computeHospitalRecommendations(
+  inc: {
+    latitude: number;
+    longitude: number;
+    road_type: string;
+    category: string;
+    description: string;
+    impact_indicator: string;
+    ai_urgency_suggestion: string;
+    coordinator_urgency_override: string | null;
+  },
+  hospitals: HospitalRecord[],
+): HospitalRecommendation[] {
+  const effU = inc.coordinator_urgency_override || inc.ai_urgency_suggestion;
+  const text = `${inc.category} ${inc.description} ${inc.impact_indicator}`.toLowerCase();
+  const needsTrauma =
+    effU === 'HIGH' ||
+    ['trauma', 'unconscious', 'trapped', 'pedestrian', 'airbag', 'pileup'].some((k) =>
+      text.includes(k),
+    );
+  const needsImaging = ['head', 'neuro', 'fracture', 'skid', 'unconscious'].some((k) =>
+    text.includes(k),
+  );
+  const speedKmh = inc.road_type === 'HIGHWAY' ? 34 : 24;
+
+  return hospitals
+    .map((h) => {
+      const distKm = haversineKm(inc.latitude, inc.longitude, h.latitude, h.longitude);
+      const estMin = Math.max(3, Math.round((distKm / speedKmh) * 60));
+      const facLower = h.available_facilities.join(' ').toLowerCase();
+
+      const reasons = [`Straight-line distance ${distKm} km (~${estMin} min planning estimate)`];
+      let score = Math.max(0, 100 - distKm * 7.5);
+
+      if (facLower.includes('emergency') || facLower.includes('casualty') || facLower.includes('er')) {
+        score += 8;
+        reasons.push('24x7 emergency department listed in directory');
+      }
+      if (needsTrauma && (facLower.includes('trauma') || facLower.includes('icu'))) {
+        score += 18;
+        reasons.push(`Listed trauma/ICU capability aligns with ${effU} urgency`);
+      }
+      if (needsImaging && (facLower.includes('ct') || facLower.includes('mri') || facLower.includes('neuro'))) {
+        score += 10;
+        reasons.push('Listed CT/MRI/neuro care matches reported incident category');
+      }
+      if (
+        facLower.includes('blood bank') &&
+        (text.includes('bleed') || text.includes('injur') || effU === 'HIGH')
+      ) {
+        score += 6;
+        reasons.push('Listed blood bank support in sample directory');
+      }
+
+      return {
+        ...h,
+        distance_km: distKm,
+        estimated_travel_min: estMin,
+        recommendation_score: Number(score.toFixed(1)),
+        recommendation_reasons: reasons,
+        disclaimer: 'Sample facility directory only; not live bed, ICU, or ED availability.',
+      };
+    })
+    .sort((a, b) => b.recommendation_score - a.recommendation_score || a.distance_km - b.distance_km);
+}
+
+function safeImageDataUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed.slice(0, 2_000_000);
+  }
+  return null;
 }
 
 export function getSqliteDbPath(): string {
@@ -433,11 +816,269 @@ export function createApiApp() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
+  // Auth endpoints
+  app.get('/api/auth/me', (req, res) => {
+    const user = resolveUser(req);
+    const adminCnt = (
+      db.prepare("SELECT COUNT(*) as cnt FROM auth_users WHERE role = 'ADMIN'").get() as { cnt: number }
+    ).cnt;
+    res.json({
+      authenticated: user !== null,
+      user,
+      effective_role: user?.role || 'PUBLIC',
+      admin_claimed: adminCnt > 0,
+      env_admin_passcode_configured: Boolean(process.env.RESQLINK_ADMIN_PASSCODE),
+    });
+  });
+
+  app.post('/api/auth/bootstrap-admin', (req, res) => {
+    const adminCnt = (
+      db.prepare("SELECT COUNT(*) as cnt FROM auth_users WHERE role = 'ADMIN'").get() as { cnt: number }
+    ).cnt;
+    if (adminCnt > 0) {
+      res.status(403).json({ error: 'An Administrator account is already configured. Please sign in.' });
+      return;
+    }
+    const { username, password, full_name } = req.body as {
+      username?: string;
+      password?: string;
+      full_name?: string;
+    };
+    const uName = (username || '').trim();
+    const pwd = password || '';
+    if (uName.length < 3 || pwd.length < 6) {
+      res.status(400).json({ error: 'Username (>= 3 chars) and password (>= 6 chars) are required.' });
+      return;
+    }
+    const existing = db.prepare('SELECT username FROM auth_users WHERE username = ?').get(uName);
+    if (existing) {
+      res.status(400).json({ error: 'Username already exists.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const name = (full_name || 'System Administrator').trim();
+    db.prepare(
+      "INSERT INTO auth_users (username, password_hash, first_name, email, role, phone, is_active, created_at) VALUES (?, ?, ?, '', 'ADMIN', '', 1, ?)",
+    ).run(uName, hashPassword(pwd), name, now);
+
+    const token = issueToken(uName);
+    res.status(201).json({
+      token,
+      user: { username: uName, first_name: name, email: '', role: 'ADMIN', phone: '', is_active: true },
+    });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const { username, password, full_name, phone } = req.body as {
+      username?: string;
+      password?: string;
+      full_name?: string;
+      phone?: string;
+    };
+    const uName = (username || '').trim();
+    const pwd = password || '';
+    if (uName.length < 3 || pwd.length < 6) {
+      res.status(400).json({ error: 'Username (>= 3 chars) and password (>= 6 chars) are required.' });
+      return;
+    }
+    const existing = db.prepare('SELECT username FROM auth_users WHERE username = ?').get(uName);
+    if (existing) {
+      res.status(400).json({ error: 'Username already exists.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const name = (full_name || '').trim();
+    const phoneStr = (phone || '').trim();
+    db.prepare(
+      "INSERT INTO auth_users (username, password_hash, first_name, email, role, phone, is_active, created_at) VALUES (?, ?, ?, '', 'PUBLIC', ?, 1, ?)",
+    ).run(uName, hashPassword(pwd), name, phoneStr, now);
+
+    const token = issueToken(uName);
+    res.status(201).json({
+      token,
+      user: {
+        username: uName,
+        first_name: name,
+        email: '',
+        role: 'PUBLIC',
+        phone: phoneStr,
+        is_active: true,
+      },
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const { username, password, admin_passcode } = req.body as {
+      username?: string;
+      password?: string;
+      admin_passcode?: string;
+    };
+
+    const envPasscode = process.env.RESQLINK_ADMIN_PASSCODE || '';
+    if (admin_passcode && envPasscode) {
+      const aBuf = Buffer.from(admin_passcode);
+      const bBuf = Buffer.from(envPasscode);
+      if (aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf)) {
+        const existing = db.prepare('SELECT * FROM auth_users WHERE username = ?').get('env_admin');
+        if (!existing) {
+          db.prepare(
+            "INSERT INTO auth_users (username, password_hash, first_name, email, role, phone, is_active, created_at) VALUES ('env_admin', '', 'Environment Admin', '', 'ADMIN', '', 1, ?)",
+          ).run(new Date().toISOString());
+        } else {
+          db.prepare("UPDATE auth_users SET role = 'ADMIN' WHERE username = 'env_admin'").run();
+        }
+        res.json({
+          token: issueToken('env_admin'),
+          user: {
+            username: 'env_admin',
+            first_name: 'Environment Admin',
+            email: '',
+            role: 'ADMIN',
+            phone: '',
+            is_active: true,
+          },
+        });
+        return;
+      }
+      res.status(401).json({ error: 'Invalid admin passcode.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT * FROM auth_users WHERE username = ?')
+      .get((username || '').trim()) as Record<string, unknown> | undefined;
+    if (!row || !Boolean(row.is_active) || !verifyPassword(password || '', String(row.password_hash))) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+    res.json({
+      token: issueToken(String(row.username)),
+      user: {
+        username: String(row.username),
+        first_name: String(row.first_name),
+        email: String(row.email),
+        role: String(row.role) as UserRole,
+        phone: String(row.phone),
+        is_active: Boolean(row.is_active),
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth.startsWith('Bearer ')) {
+      db.prepare('DELETE FROM auth_tokens WHERE token_key = ?').run(auth.slice(7).trim());
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/users', (req, res) => {
+    if (!requireRoles(req, res, ['ADMIN'])) return;
+    const rows = db
+      .prepare('SELECT username, first_name, email, role, phone, is_active FROM auth_users ORDER BY role, username')
+      .all() as Array<Record<string, unknown>>;
+    res.json({
+      users: rows.map((r) => ({
+        username: String(r.username),
+        first_name: String(r.first_name),
+        email: String(r.email),
+        role: String(r.role) as UserRole,
+        phone: String(r.phone),
+        is_active: Boolean(r.is_active),
+      })),
+    });
+  });
+
+  app.post('/api/auth/users', (req, res) => {
+    if (!requireRoles(req, res, ['ADMIN'])) return;
+    const { username, password, role, full_name, phone } = req.body as {
+      username?: string;
+      password?: string;
+      role?: UserRole;
+      full_name?: string;
+      phone?: string;
+    };
+    const uName = (username || '').trim();
+    const pwd = password || '';
+    const nextRole = (role || 'COORDINATOR') as UserRole;
+    if (!['PUBLIC', 'COORDINATOR', 'AMBULANCE', 'ADMIN'].includes(nextRole)) {
+      res.status(400).json({ error: 'Invalid user role.' });
+      return;
+    }
+    if (uName.length < 3 || pwd.length < 6) {
+      res.status(400).json({ error: 'Username (>= 3 chars) and password (>= 6 chars) are required.' });
+      return;
+    }
+    const existing = db.prepare('SELECT username FROM auth_users WHERE username = ?').get(uName);
+    if (existing) {
+      res.status(400).json({ error: 'Username already exists.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const name = (full_name || uName).trim();
+    const phoneStr = (phone || '').trim();
+    db.prepare(
+      "INSERT INTO auth_users (username, password_hash, first_name, email, role, phone, is_active, created_at) VALUES (?, ?, ?, '', ?, ?, 1, ?)",
+    ).run(uName, hashPassword(pwd), name, nextRole, phoneStr, now);
+
+    res.status(201).json({
+      user: {
+        username: uName,
+        first_name: name,
+        email: '',
+        role: nextRole,
+        phone: phoneStr,
+        is_active: true,
+      },
+    });
+  });
+
+  app.patch('/api/auth/users/:username', (req, res) => {
+    const admin = requireRoles(req, res, ['ADMIN']);
+    if (!admin) return;
+    const targetName = req.params.username;
+    const existing = db
+      .prepare('SELECT * FROM auth_users WHERE username = ?')
+      .get(targetName) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    const { role, is_active } = req.body as { role?: UserRole; is_active?: boolean };
+    if (role) {
+      if (!['PUBLIC', 'COORDINATOR', 'AMBULANCE', 'ADMIN'].includes(role)) {
+        res.status(400).json({ error: 'Invalid user role.' });
+        return;
+      }
+      db.prepare('UPDATE auth_users SET role = ? WHERE username = ?').run(role, targetName);
+    }
+    if (typeof is_active === 'boolean' && targetName !== admin.username) {
+      db.prepare('UPDATE auth_users SET is_active = ? WHERE username = ?').run(
+        is_active ? 1 : 0,
+        targetName,
+      );
+    }
+    const updated = db
+      .prepare('SELECT username, first_name, email, role, phone, is_active FROM auth_users WHERE username = ?')
+      .get(targetName) as Record<string, unknown>;
+    res.json({
+      user: {
+        username: String(updated.username),
+        first_name: String(updated.first_name),
+        email: String(updated.email),
+        role: String(updated.role) as UserRole,
+        phone: String(updated.phone),
+        is_active: Boolean(updated.is_active),
+      },
+    });
+  });
+
   app.get('/api/dashboard', (_req, res) => {
     res.json(payload());
   });
 
   app.post('/api/reset', (req, res) => {
+    if (!requireRoles(req, res, ['ADMIN'])) return;
     const requested = (req.body as { regionId?: IndiaRegionId } | undefined)?.regionId;
     seedRegionSqlite(requested || getActiveRegionId());
     res.json(payload());
@@ -478,8 +1119,13 @@ export function createApiApp() {
     }
 
     const region = INDIA_REGIONS[getActiveRegionId()];
-    const lat = Number(latitude) || region.center[0];
-    const lng = Number(longitude) || region.center[1];
+    const lat = latitude !== undefined ? Number(latitude) : region.center[0];
+    const lng = longitude !== undefined ? Number(longitude) : region.center[1];
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+      res.status(400).json({ error: 'Invalid GPS coordinates.' });
+      return;
+    }
+
     const impact =
       impact_indicator ||
       (description.toLowerCase().includes('unconscious')
@@ -500,7 +1146,7 @@ export function createApiApp() {
     });
 
     const now = new Date().toISOString();
-    const id = `INC-${Date.now().toString().slice(-5)}`;
+    const id = `INC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     db.prepare(`
       INSERT INTO incidents_incident (
@@ -509,12 +1155,12 @@ export function createApiApp() {
         evidence_image_name, evidence_image_url, camera_id, device_identifier,
         ai_urgency_suggestion, ai_analysis_json, coordinator_urgency_override,
         verification_status, response_status, assigned_ambulance_id, selected_hospital_id,
-        is_simulated, is_demo, timestamp
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duplicate_of_id, is_simulated, is_demo, timestamp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
     `).run(
       id,
       'PUBLIC_REPORT',
-      location.trim(),
+      location.trim().slice(0, 180),
       lat,
       lng,
       description.trim(),
@@ -525,7 +1171,7 @@ export function createApiApp() {
       reporter_name?.trim() || 'Anonymous Public Reporter',
       contact_number?.trim() || '',
       evidence_image_name || null,
-      evidence_image_url || null,
+      safeImageDataUrl(evidence_image_url),
       null,
       null,
       analysis.suggested_priority,
@@ -550,10 +1196,21 @@ export function createApiApp() {
       now,
     );
 
+    createNotification(
+      `New Public Report: ${id}`,
+      `Reported at ${location.trim()}. Suggested urgency: ${analysis.suggested_priority}.`,
+      analysis.suggested_priority === 'HIGH' ? 'HIGH' : 'WARNING',
+      'COORDINATOR',
+      id,
+    );
+
     res.status(201).json({ created_id: id, ...payload() });
   });
 
   app.post('/api/alerts/vehicle', (req, res) => {
+    const actor = requireRoles(req, res, ['COORDINATOR', 'AMBULANCE', 'ADMIN']);
+    if (!actor) return;
+
     const {
       device_identifier,
       latitude,
@@ -593,8 +1250,8 @@ export function createApiApp() {
     });
 
     const now = new Date().toISOString();
-    const id = `INC-${Date.now().toString().slice(-5)}`;
-    const alertId = `VAL-${Date.now().toString().slice(-5)}`;
+    const id = `INC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const alertId = `VAL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     db.exec('BEGIN');
     try {
@@ -605,8 +1262,8 @@ export function createApiApp() {
           evidence_image_name, evidence_image_url, camera_id, device_identifier,
           ai_urgency_suggestion, ai_analysis_json, coordinator_urgency_override,
           verification_status, response_status, assigned_ambulance_id, selected_hospital_id,
-          is_simulated, is_demo, timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          duplicate_of_id, is_simulated, is_demo, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
       `).run(
         id,
         'VEHICLE_ALERT',
@@ -649,8 +1306,16 @@ export function createApiApp() {
         `LOG-${Date.now().toString().slice(-5)}`,
         id,
         'Alert received',
-        `SIMULATED vehicle/mobile crash alert transmitted from ${devId}.`,
+        `SIMULATED vehicle/mobile crash alert transmitted from ${devId} by ${actor.username}.`,
         now,
+      );
+
+      createNotification(
+        `Simulated Vehicle Alert: ${id}`,
+        `Device ${devId} triggered telemetry alert near ${location?.trim() || region.label}.`,
+        analysis.suggested_priority === 'HIGH' ? 'HIGH' : 'WARNING',
+        'COORDINATOR',
+        id,
       );
 
       db.exec('COMMIT');
@@ -663,6 +1328,9 @@ export function createApiApp() {
   });
 
   app.post('/api/cctv/detect', (req, res) => {
+    const actor = requireRoles(req, res, ['COORDINATOR', 'ADMIN']);
+    if (!actor) return;
+
     const { camera_id, video_name, detection_summary, vehicles_tracked } = req.body as {
       camera_id?: string;
       video_name?: string;
@@ -683,7 +1351,7 @@ export function createApiApp() {
     });
 
     const now = new Date().toISOString();
-    const id = `INC-${Date.now().toString().slice(-5)}`;
+    const id = `INC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const desc =
       detection_summary?.trim() ||
       `Suspected visual event detected on ${video_name || 'prerecorded sample footage'} (${cam.camera_id}). Requires coordinator verification; visual frame analysis cannot confirm injury.`;
@@ -695,8 +1363,8 @@ export function createApiApp() {
         evidence_image_name, evidence_image_url, camera_id, device_identifier,
         ai_urgency_suggestion, ai_analysis_json, coordinator_urgency_override,
         verification_status, response_status, assigned_ambulance_id, selected_hospital_id,
-        is_simulated, is_demo, timestamp
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duplicate_of_id, is_simulated, is_demo, timestamp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
     `).run(
       id,
       'CCTV_ALERT',
@@ -732,24 +1400,39 @@ export function createApiApp() {
       `LOG-${Date.now().toString().slice(-5)}`,
       id,
       'Alert received',
-      `Suspected visual event flagged at ${cam.camera_id} (${cam.location}).`,
+      `Suspected visual event flagged at ${cam.camera_id} (${cam.location}) by ${actor.username}.`,
       now,
+    );
+
+    createNotification(
+      `CCTV Visual Event Flagged: ${id}`,
+      `Camera ${cam.camera_id} at ${cam.location} requires verification.`,
+      'WARNING',
+      'COORDINATOR',
+      id,
     );
 
     res.status(201).json({ created_id: id, ...payload() });
   });
 
   app.post('/api/incidents/:id/verify', (req, res) => {
+    const actor = requireRoles(req, res, ['COORDINATOR', 'ADMIN']);
+    if (!actor) return;
+
     const { id } = req.params;
     const { decision, notes, urgency_override } = req.body as {
       decision: VerificationStatus;
       notes?: string;
       urgency_override?: UrgencyPriority | null;
     };
+    if (!['VERIFIED', 'REJECTED', 'NEEDS_REVIEW'].includes(decision)) {
+      res.status(400).json({ error: 'Invalid verification decision.' });
+      return;
+    }
 
     const existing = db
-      .prepare('SELECT incident_id FROM incidents_incident WHERE incident_id = ?')
-      .get(id);
+      .prepare('SELECT incident_id, ai_urgency_suggestion FROM incidents_incident WHERE incident_id = ?')
+      .get(id) as { incident_id: string; ai_urgency_suggestion: string } | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Incident not found.' });
       return;
@@ -778,7 +1461,7 @@ export function createApiApp() {
           `LOG-${Date.now().toString().slice(-5)}A`,
           id,
           'Incident reviewed',
-          notes?.trim() || 'Reviewed by authorized coordinator.',
+          notes?.trim() || `Reviewed by ${actor.username} (${actor.role}).`,
           now,
         );
         insLog.run(
@@ -786,20 +1469,119 @@ export function createApiApp() {
           id,
           'Incident verified',
           urgency_override
-            ? `Verified; coordinator set urgency to ${urgency_override}.`
-            : 'Verified for emergency coordination.',
+            ? `Verified by ${actor.username}; urgency set to ${urgency_override}.`
+            : `Verified by ${actor.username} for emergency coordination.`,
           now,
+        );
+        createNotification(
+          `Incident Verified: ${id}`,
+          `Verified by ${actor.username}. Ready for sample ambulance coordination.`,
+          (urgency_override || existing.ai_urgency_suggestion) === 'HIGH' ? 'HIGH' : 'INFO',
+          'AMBULANCE',
+          id,
+        );
+      } else if (decision === 'NEEDS_REVIEW') {
+        insLog.run(
+          `LOG-${Date.now().toString().slice(-5)}`,
+          id,
+          'Incident reviewed',
+          notes?.trim() || `Flagged for further review by ${actor.username}.`,
+          now,
+        );
+        createNotification(
+          `Needs Further Review: ${id}`,
+          notes?.trim() || `${id} marked for follow-up review.`,
+          'WARNING',
+          'COORDINATOR',
+          id,
         );
       } else {
         insLog.run(
           `LOG-${Date.now().toString().slice(-5)}`,
           id,
           'Incident reviewed',
-          notes?.trim() || 'Marked as false alert / rejected by coordinator.',
+          notes?.trim() || `Marked as false alert / rejected by ${actor.username}.`,
           now,
         );
       }
 
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    res.json(payload());
+  });
+
+  app.post('/api/incidents/:id/link-duplicate', (req, res) => {
+    const actor = requireRoles(req, res, ['COORDINATOR', 'ADMIN']);
+    if (!actor) return;
+
+    const { id } = req.params;
+    const { duplicate_of_id } = req.body as { duplicate_of_id?: string | null };
+    const inc = db
+      .prepare('SELECT incident_id, source FROM incidents_incident WHERE incident_id = ?')
+      .get(id) as { incident_id: string; source: string } | undefined;
+    if (!inc) {
+      res.status(404).json({ error: 'Incident not found.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const targetPrimary = (duplicate_of_id || '').trim();
+    if (!targetPrimary) {
+      db.prepare('UPDATE incidents_incident SET duplicate_of_id = NULL WHERE incident_id = ?').run(id);
+      db.prepare(
+        'INSERT INTO incidents_responselog (id, incident_id, milestone, notes, created_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(`LOG-${Date.now().toString().slice(-5)}`, id, 'Incident reviewed', `Duplicate link cleared by ${actor.username}.`, now);
+      res.json(payload());
+      return;
+    }
+
+    if (targetPrimary === id) {
+      res.status(400).json({ error: 'Cannot link an incident as a duplicate of itself.' });
+      return;
+    }
+    const primary = db
+      .prepare('SELECT incident_id FROM incidents_incident WHERE incident_id = ?')
+      .get(targetPrimary);
+    if (!primary) {
+      res.status(404).json({ error: 'Primary target incident not found.' });
+      return;
+    }
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        "UPDATE incidents_incident SET duplicate_of_id = ?, verification_status = 'REJECTED', response_status = 'INCIDENT_REVIEWED' WHERE incident_id = ?",
+      ).run(targetPrimary, id);
+
+      const insLog = db.prepare(
+        'INSERT INTO incidents_responselog (id, incident_id, milestone, notes, created_at) VALUES (?, ?, ?, ?, ?)',
+      );
+      insLog.run(
+        `LOG-${Date.now().toString().slice(-5)}D1`,
+        id,
+        'Incident reviewed',
+        `Linked as duplicate of ${targetPrimary} by ${actor.username}.`,
+        now,
+      );
+      insLog.run(
+        `LOG-${Date.now().toString().slice(-5)}D2`,
+        targetPrimary,
+        'Incident reviewed',
+        `Duplicate report ${id} (${inc.source}) merged into ${targetPrimary}.`,
+        now,
+      );
+
+      createNotification(
+        `Duplicate Linked: ${id} -> ${targetPrimary}`,
+        `Coordinator ${actor.username} linked ${id} as a duplicate of ${targetPrimary}.`,
+        'INFO',
+        'COORDINATOR',
+        targetPrimary,
+      );
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -816,6 +1598,16 @@ export function createApiApp() {
       hospital_id?: string;
       response_status?: ResponseStatus;
     };
+
+    const allowed: UserRole[] =
+      !ambulance_id &&
+      !hospital_id &&
+      (response_status === 'AMBULANCE_EN_ROUTE' || response_status === 'ARRIVAL_RECORDED')
+        ? ['COORDINATOR', 'AMBULANCE', 'ADMIN']
+        : ['COORDINATOR', 'ADMIN'];
+
+    const actor = requireRoles(req, res, allowed);
+    if (!actor) return;
 
     const inc = db
       .prepare('SELECT * FROM incidents_incident WHERE incident_id = ?')
@@ -857,8 +1649,15 @@ export function createApiApp() {
             `LOG-${Date.now().toString().slice(-5)}`,
             id,
             'Ambulance assigned',
-            `Sample ambulance ${ambulance_id} assigned (demo simulation only).`,
+            `Sample ambulance ${ambulance_id} assigned by ${actor.username} (demo simulation only).`,
             now,
+          );
+          createNotification(
+            `Ambulance Assigned: ${ambulance_id} -> ${id}`,
+            `${ambulance_id} assigned to ${String(inc.location)} by ${actor.username}.`,
+            'HIGH',
+            'AMBULANCE',
+            id,
           );
         }
       }
@@ -915,10 +1714,17 @@ export function createApiApp() {
             `LOG-${Date.now().toString().slice(-5)}`,
             id,
             entry.label,
-            `Simulated status updated to ${entry.label}.`,
+            `Status updated to ${entry.label} by ${actor.username} (demo simulation).`,
             now,
           );
         }
+        createNotification(
+          `Timeline Update (${id}): ${entry.label}`,
+          `${String(inc.location)} updated to '${entry.label}' by ${actor.username}.`,
+          'INFO',
+          'ALL',
+          id,
+        );
       }
 
       db.exec('COMMIT');
@@ -931,8 +1737,15 @@ export function createApiApp() {
   });
 
   app.post('/api/ambulances/:id/status', (req, res) => {
+    const actor = requireRoles(req, res, ['AMBULANCE', 'COORDINATOR', 'ADMIN']);
+    if (!actor) return;
+
     const { id } = req.params;
     const { availability } = req.body as { availability: AmbulanceAvailability };
+    if (!['Available', 'Assigned', 'En route', 'Arrived'].includes(availability)) {
+      res.status(400).json({ error: 'Invalid availability value.' });
+      return;
+    }
     const existing = db
       .prepare('SELECT ambulance_id FROM incidents_ambulance WHERE ambulance_id = ?')
       .get(id);
@@ -955,20 +1768,34 @@ export function createApiApp() {
       ).run(availability, availability, now, id);
     }
 
+    createNotification(
+      `Fleet Status: ${id} is ${availability}`,
+      `Updated by ${actor.username} (${actor.role}).`,
+      'INFO',
+      'COORDINATOR',
+      null,
+    );
+
     res.json(payload());
   });
 
   app.post('/api/ai/predict', (req, res) => {
     const { source, event_type, impact_indicator, vehicles_involved, road_type, additional_info } =
       req.body;
+    let vehNum: number | null = null;
+    if (vehicles_involved !== '' && vehicles_involved !== null && vehicles_involved !== undefined) {
+      const parsed = Number(vehicles_involved);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 100) {
+        res.status(400).json({ error: 'vehicles_involved must be a positive integer (1-100) or blank.' });
+        return;
+      }
+      vehNum = parsed;
+    }
     const result = assessIncidentUrgency({
       source: source || 'PUBLIC_REPORT',
       event_type: event_type || 'Road Collision',
       impact_indicator: impact_indicator || 'UNKNOWN',
-      vehicles_involved:
-        vehicles_involved === '' || vehicles_involved === null || vehicles_involved === undefined
-          ? null
-          : Number(vehicles_involved),
+      vehicles_involved: vehNum,
       road_type: road_type || 'INTERSECTION',
       additional_info: additional_info || '',
     });
@@ -977,20 +1804,44 @@ export function createApiApp() {
 
   app.get('/api/incidents/:id/hospitals', (req, res) => {
     const inc = db
-      .prepare('SELECT latitude, longitude FROM incidents_incident WHERE incident_id = ?')
-      .get(req.params.id) as { latitude: number; longitude: number } | undefined;
+      .prepare(
+        'SELECT latitude, longitude, road_type, category, description, impact_indicator, ai_urgency_suggestion, coordinator_urgency_override FROM incidents_incident WHERE incident_id = ?',
+      )
+      .get(req.params.id) as
+      | {
+          latitude: number;
+          longitude: number;
+          road_type: string;
+          category: string;
+          description: string;
+          impact_indicator: string;
+          ai_urgency_suggestion: string;
+          coordinator_urgency_override: string | null;
+        }
+      | undefined;
     if (!inc) {
       res.status(404).json({ error: 'Incident not found.' });
       return;
     }
-    const list = queryHospitals()
-      .map((h) => ({
-        ...h,
-        distance_km: haversineKm(inc.latitude, inc.longitude, h.latitude, h.longitude),
-        disclaimer: 'Sample facility directory only; not live bed or ED availability.',
-      }))
-      .sort((a, b) => a.distance_km - b.distance_km);
-    res.json(list);
+    res.json(computeHospitalRecommendations(inc, queryHospitals()));
+  });
+
+  app.get('/api/notifications', (_req, res) => {
+    res.json({ notifications: queryNotifications() });
+  });
+
+  app.post('/api/notifications/:id/read', (req, res) => {
+    if (!requireRoles(req, res, ['COORDINATOR', 'AMBULANCE', 'ADMIN'])) return;
+    db.prepare('UPDATE incidents_notification SET is_read = 1 WHERE notification_id = ?').run(
+      req.params.id,
+    );
+    res.json(payload());
+  });
+
+  app.post('/api/notifications/read-all', (req, res) => {
+    if (!requireRoles(req, res, ['COORDINATOR', 'AMBULANCE', 'ADMIN'])) return;
+    db.prepare('UPDATE incidents_notification SET is_read = 1 WHERE is_read = 0').run();
+    res.json(payload());
   });
 
   return app;

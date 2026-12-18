@@ -27,9 +27,13 @@ SAFEGUARD_NOTE = (
     "Decision support only: AI cannot diagnose injuries or confirm medical severity. "
     "Unknown information is never interpreted as LOW urgency. Authorized coordinator review is mandatory."
 )
+PRELIMINARY_NOTE = (
+    "Preliminary benchmark evaluated on a small 24-row sample dataset (12-row stratified holdout). "
+    "Not a clinically validated triage or severity classifier."
+)
 
 
-def _format_summary(name, y_test, preds):
+def _format_summary(name, y_test, preds, dataset_size, test_size):
     rep = classification_report(y_test, preds, output_dict=True, zero_division=0)
     macro = rep.get("macro avg", {})
     return {
@@ -41,6 +45,10 @@ def _format_summary(name, y_test, preds):
         "confusion_matrix": confusion_matrix(
             y_test, preds, labels=["HIGH", "MEDIUM", "LOW"]
         ).tolist(),
+        "dataset_size": int(dataset_size),
+        "test_size": int(test_size),
+        "is_preliminary": True,
+        "evaluation_note": PRELIMINARY_NOTE,
     }
 
 
@@ -87,8 +95,8 @@ def train_and_evaluate():
     dt_preds = dt_pipeline.predict(X_test)
 
     summaries = [
-        _format_summary("Random Forest Classifier", y_test, rf_preds),
-        _format_summary("Decision Tree Classifier", y_test, dt_preds),
+        _format_summary("Random Forest Classifier", y_test, rf_preds, len(df), len(y_test)),
+        _format_summary("Decision Tree Classifier", y_test, dt_preds, len(df), len(y_test)),
     ]
 
     joblib.dump(rf_pipeline, RF_MODEL_PATH)
@@ -100,7 +108,7 @@ def train_and_evaluate():
 def load_metrics():
     if METRICS_PATH.exists():
         data = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, list):
+        if isinstance(data, list) and data and "is_preliminary" in data[0]:
             return data
     return train_and_evaluate()
 
@@ -118,15 +126,24 @@ def predict_urgency(
     rf_model = joblib.load(RF_MODEL_PATH)
     dt_model = joblib.load(DT_MODEL_PATH)
 
-    veh_val = int(vehicles_involved) if vehicles_involved is not None else -1
+    veh_clean = None
+    if vehicles_involved is not None:
+        try:
+            parsed = int(vehicles_involved)
+            if parsed > 0:
+                veh_clean = min(parsed, 50)
+        except (TypeError, ValueError):
+            veh_clean = None
+
+    veh_val = veh_clean if veh_clean is not None else -1
     row = pd.DataFrame(
         [
             {
-                "source": source or "PUBLIC_REPORT",
-                "event_type": event_type or "Road Collision",
-                "impact_indicator": impact_indicator or "UNKNOWN",
+                "source": str(source or "PUBLIC_REPORT"),
+                "event_type": str(event_type or "Road Collision"),
+                "impact_indicator": str(impact_indicator or "UNKNOWN"),
                 "vehicles_involved": veh_val,
-                "road_type": road_type or "INTERSECTION",
+                "road_type": str(road_type or "INTERSECTION"),
             }
         ]
     )
@@ -142,7 +159,7 @@ def predict_urgency(
 
     # Safeguard: missing/unknown information must never be auto-downgraded to LOW
     missing_fields = []
-    if vehicles_involved is None:
+    if veh_clean is None:
         missing_fields.append("Number of vehicles involved")
     if not impact_indicator or impact_indicator == "UNKNOWN":
         missing_fields.append("Impact / injury confirmation")
@@ -158,7 +175,7 @@ def predict_urgency(
         f"Source channel: {(source or 'PUBLIC_REPORT').replace('_', ' ')} ({event_type or 'Road Collision'})",
         f"Road type: {(road_type or 'INTERSECTION').replace('_', ' ')}",
         f"Impact indicator: {impact_indicator or 'UNKNOWN'}",
-        f"Vehicles involved: {vehicles_involved if vehicles_involved is not None else 'Unknown (treated cautiously, not downgraded to LOW)'}",
+        f"Vehicles involved: {veh_clean if veh_clean is not None else 'Unknown (treated cautiously, not downgraded to LOW)'}",
     ]
 
     return {

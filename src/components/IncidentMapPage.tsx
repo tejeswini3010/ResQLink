@@ -6,6 +6,7 @@ import type {
   HospitalRecord,
   IncidentRecord,
   ResponseStatus,
+  UserRole,
 } from '../types/resqlink';
 
 interface IncidentMapPageProps {
@@ -15,6 +16,7 @@ interface IncidentMapPageProps {
   cameras: CCTVCameraRecord[];
   selectedIncidentId: string;
   regionCenter?: [number, number];
+  userRole: UserRole;
   onSelectIncident: (id: string) => void;
   onUpdateStatus: (
     incidentId: string,
@@ -38,6 +40,7 @@ export function IncidentMapPage({
   cameras,
   selectedIncidentId,
   regionCenter,
+  userRole,
   onSelectIncident,
   onUpdateStatus,
 }: IncidentMapPageProps) {
@@ -47,11 +50,14 @@ export function IncidentMapPage({
     ? STAGES.findIndex((s) => s.status === selected.response_status)
     : -1;
 
+  const isCoordinator = userRole === 'COORDINATOR' || userRole === 'ADMIN';
+  const isAmbulance = userRole === 'AMBULANCE';
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold text-slate-900">
-          Interactive Incident Map & Response Timeline
+          Interactive Incident Map &amp; Response Timeline
         </h1>
         <p className="text-xs text-slate-600 mt-0.5">
           Leaflet + OpenStreetMap spatial overview showing suspected incidents, verified incidents,
@@ -106,21 +112,26 @@ export function IncidentMapPage({
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-slate-500" />
-                  6-Stage Progress (Click to advance)
+                  6-Stage Response Progress
                 </div>
 
                 <div className="space-y-2">
                   {STAGES.map((st, idx) => {
                     const done = idx <= activeStageIdx;
                     const log = selected.response_logs.find((l) => l.milestone === st.label);
+                    const allowed =
+                      isCoordinator ||
+                      (isAmbulance &&
+                        (st.status === 'AMBULANCE_EN_ROUTE' || st.status === 'ARRIVAL_RECORDED'));
                     return (
                       <button
                         key={st.status}
                         type="button"
+                        disabled={!allowed}
                         onClick={() =>
                           onUpdateStatus(selected.incident_id, { response_status: st.status })
                         }
-                        className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between ${
+                        className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between disabled:opacity-60 ${
                           done
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -139,7 +150,9 @@ export function IncidentMapPage({
                                 hour: '2-digit',
                                 minute: '2-digit',
                               })
-                            : 'Pending'}
+                            : allowed
+                              ? 'Pending'
+                              : 'View only'}
                         </span>
                       </button>
                     );

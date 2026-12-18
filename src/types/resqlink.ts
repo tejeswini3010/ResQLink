@@ -1,6 +1,21 @@
+export type UserRole = 'PUBLIC' | 'COORDINATOR' | 'AMBULANCE' | 'ADMIN';
+
+export interface UserProfile {
+  username: string;
+  first_name: string;
+  email: string;
+  role: UserRole;
+  phone: string;
+  is_active: boolean;
+}
+
 export type IncidentSourceType = 'CCTV_ALERT' | 'VEHICLE_ALERT' | 'PUBLIC_REPORT';
 
-export type VerificationStatus = 'PENDING_VERIFICATION' | 'VERIFIED' | 'REJECTED';
+export type VerificationStatus =
+  | 'PENDING_VERIFICATION'
+  | 'NEEDS_REVIEW'
+  | 'VERIFIED'
+  | 'REJECTED';
 
 export type ResponseStatus =
   | 'ALERT_RECEIVED'
@@ -31,6 +46,17 @@ export interface ResponseLogItem {
   created_at: string;
 }
 
+export interface DuplicateCandidate {
+  incident_id: string;
+  source: IncidentSourceType;
+  location: string;
+  verification_status: VerificationStatus;
+  distance_km: number;
+  time_diff_min: number;
+  similarity_score: number;
+  reason: string;
+}
+
 export interface UrgencyFeatureSet {
   source: IncidentSourceType;
   event_type: string;
@@ -47,6 +73,10 @@ export interface ModelMetricSummary {
   recall: number;
   f1_score: number;
   confusion_matrix: number[][]; // HIGH, MEDIUM, LOW
+  dataset_size?: number;
+  test_size?: number;
+  is_preliminary?: boolean;
+  evaluation_note?: string;
 }
 
 export interface AIUrgencyResult {
@@ -84,6 +114,9 @@ export interface IncidentRecord {
   response_status: ResponseStatus;
   assigned_ambulance_id: string | null;
   selected_hospital_id: string | null;
+  duplicate_of_id?: string | null;
+  linked_duplicate_ids?: string[];
+  possible_duplicates?: DuplicateCandidate[];
   is_simulated: boolean;
   is_demo: boolean;
   timestamp: string;
@@ -113,4 +146,36 @@ export interface HospitalRecord {
   available_facilities: string[];
   is_demo: boolean;
   last_updated: string;
+}
+
+export interface HospitalRecommendation extends HospitalRecord {
+  distance_km: number;
+  estimated_travel_min: number;
+  recommendation_score: number;
+  recommendation_reasons: string[];
+  disclaimer?: string;
+}
+
+export interface NotificationRecord {
+  notification_id: string;
+  recipient_role: string;
+  incident_id: string | null;
+  title: string;
+  message: string;
+  severity: 'INFO' | 'WARNING' | 'HIGH';
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface AnalyticsSummary {
+  total_incidents: number;
+  by_source: Record<IncidentSourceType, number>;
+  by_urgency: Record<UrgencyPriority, number>;
+  by_verification: Record<VerificationStatus, number>;
+  by_response: Record<ResponseStatus, number>;
+  duplicates_linked: number;
+  pending_over_10m: number;
+  avg_verification_delay_min: number;
+  avg_assignment_delay_min: number;
+  avg_arrival_delay_min: number;
 }

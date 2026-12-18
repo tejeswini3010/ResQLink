@@ -5,11 +5,13 @@ import type {
   AmbulanceRecord,
   IncidentRecord,
   ResponseStatus,
+  UserRole,
 } from '../types/resqlink';
 
 interface AmbulanceCoordinationPageProps {
   ambulances: AmbulanceRecord[];
   incidents: IncidentRecord[];
+  userRole: UserRole;
   onAssignAmbulance: (
     incidentId: string,
     payload: { ambulance_id: string; response_status?: ResponseStatus },
@@ -23,6 +25,7 @@ interface AmbulanceCoordinationPageProps {
 export function AmbulanceCoordinationPage({
   ambulances,
   incidents,
+  userRole,
   onAssignAmbulance,
   onUpdateAmbulanceStatus,
 }: AmbulanceCoordinationPageProps) {
@@ -38,9 +41,12 @@ export function AmbulanceCoordinationPage({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
 
+  const canAssign = userRole === 'COORDINATOR' || userRole === 'ADMIN';
+  const canUpdateFleet = userRole === 'AMBULANCE' || userRole === 'COORDINATOR' || userRole === 'ADMIN';
+
   const handleAssign = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedIncidentId || !selectedAmbulanceId) return;
+    if (!canAssign || !selectedIncidentId || !selectedAmbulanceId) return;
     setBusy(true);
     setNotice('');
     try {
@@ -61,7 +67,7 @@ export function AmbulanceCoordinationPage({
         </h1>
         <p className="text-xs text-slate-600 mt-0.5">
           Manage simulated DEMO ambulance availability, assign units to verified incidents, and
-          advance simulated response milestones.
+          update field response milestones.
         </p>
       </div>
 
@@ -75,12 +81,19 @@ export function AmbulanceCoordinationPage({
         </span>
       </div>
 
-      {/* Assignment Form */}
+      {/* Assignment Form (Coordinator / Admin) */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-          <Ambulance className="w-4 h-4 text-orange-600" />
-          Assign Available Sample Ambulance to Verified Incident
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <Ambulance className="w-4 h-4 text-orange-600" />
+            Assign Available Sample Ambulance to Verified Incident
+          </h2>
+          {!canAssign && (
+            <span className="text-[11px] font-mono text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+              Coordinator/Admin required for assignment
+            </span>
+          )}
+        </div>
 
         {notice && (
           <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-800 flex items-center gap-2">
@@ -96,9 +109,10 @@ export function AmbulanceCoordinationPage({
             </label>
             <select
               id="coord-incident"
+              disabled={!canAssign}
               value={selectedIncidentId}
               onChange={(e) => setSelectedIncidentId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
             >
               {verifiedIncidents.length === 0 ? (
                 <option value="">No verified incidents yet</option>
@@ -118,9 +132,10 @@ export function AmbulanceCoordinationPage({
             </label>
             <select
               id="coord-amb"
+              disabled={!canAssign}
               value={selectedAmbulanceId}
               onChange={(e) => setSelectedAmbulanceId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white disabled:opacity-50"
             >
               {availableUnits.length === 0 ? (
                 <option value="">No units currently Available</option>
@@ -136,7 +151,7 @@ export function AmbulanceCoordinationPage({
 
           <button
             type="submit"
-            disabled={busy || !selectedIncidentId || !selectedAmbulanceId}
+            disabled={!canAssign || busy || !selectedIncidentId || !selectedAmbulanceId}
             className="px-4 py-2 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 rounded-lg disabled:opacity-50"
           >
             Assign Sample Ambulance
@@ -196,7 +211,7 @@ export function AmbulanceCoordinationPage({
                     <select
                       aria-label={`Status for ${amb.ambulance_id}`}
                       value={amb.availability}
-                      disabled={busy}
+                      disabled={!canUpdateFleet || busy}
                       onChange={async (e) => {
                         const val = e.target.value as AmbulanceAvailability;
                         setBusy(true);
@@ -206,7 +221,7 @@ export function AmbulanceCoordinationPage({
                           setBusy(false);
                         }
                       }}
-                      className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                      className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs disabled:opacity-50"
                     >
                       <option value="Available">Available</option>
                       <option value="Assigned">Assigned</option>
